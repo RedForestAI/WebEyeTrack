@@ -1,4 +1,4 @@
-import { BASELINE_OPTIONS, OPTIMIZED_OPTIONS } from "webeyetrack";
+import { BASELINE_OPTIONS, OPTIMIZED_OPTIONS, ADAPTIVE_OPTIONS } from "webeyetrack";
 import type { EfficiencyOptions } from "webeyetrack";
 
 export interface Variant {
@@ -41,6 +41,27 @@ export const ABLATIONS: Variant[] = [
   single("slim", "+Slim", "Send only the gaze point back to the page.", { slimResults: true }),
 ];
 
+export const CAPPED: Variant = {
+  id: "cap10",
+  label: "Opt+Cap10",
+  description: "Optimized, inference capped at a fixed 10 Hz (naive rate reduction).",
+  options: { ...OPTIMIZED_OPTIONS, maxFps: 10 },
+};
+
+export const ADAPTIVE: Variant = {
+  id: "adaptive",
+  label: "Opt+Adapt",
+  description: "Optimized plus gaze-aware adaptive rate (low rate in fixations, full rate on movement).",
+  options: ADAPTIVE_OPTIONS,
+};
+
+export const ADAPTIVE_NO_MOTION: Variant = {
+  id: "adaptive-vel",
+  label: "Opt+AdaptV",
+  description: "Adaptive rate using only gaze velocity (no eye-region pixel trigger).",
+  options: { ...ADAPTIVE_OPTIONS, adaptive: { motionTrigger: false } },
+};
+
 export const BASELINE_REPEAT: Variant = {
   ...BASELINE,
   id: "baseline-2",
@@ -49,6 +70,6 @@ export const BASELINE_REPEAT: Variant = {
 };
 
 export function variantPlan(mode: "quick" | "full"): Variant[] {
-  if (mode === "quick") return [BASELINE, OPTIMIZED, BASELINE_REPEAT];
-  return [BASELINE, ...ABLATIONS, OPTIMIZED, BASELINE_REPEAT];
+  if (mode === "quick") return [BASELINE, OPTIMIZED, ADAPTIVE, BASELINE_REPEAT];
+  return [BASELINE, ...ABLATIONS, OPTIMIZED, CAPPED, ADAPTIVE_NO_MOTION, ADAPTIVE, BASELINE_REPEAT];
 }

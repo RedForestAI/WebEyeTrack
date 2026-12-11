@@ -1,6 +1,7 @@
 import * as tf from '@tensorflow/tfjs';
 import WebEyeTrack from './WebEyeTrack';
 import { GazeResult } from './types';
+import { eyeRectFromLandmarks } from './scheduler';
 
 let tracker: WebEyeTrack;
 
@@ -24,6 +25,7 @@ function slim(result: GazeResult) {
     durations: result.durations,
     timestamp: result.timestamp,
     faceDetected: (result.facialLandmarks?.length ?? 0) > 0,
+    eyeRect: eyeRectFromLandmarks(result.facialLandmarks),
   };
 }
 
@@ -85,6 +87,7 @@ self.onmessage = async (e) => {
         id: payload?.id,
         stats: {
           ...stats,
+          ...(tracker ? tracker.work : {}),
           numTensors: mem.numTensors,
           numBytes: mem.numBytes,
           backend: tf.getBackend(),
@@ -98,6 +101,9 @@ self.onmessage = async (e) => {
       stats.processed = 0;
       stats.dropped = 0;
       stats.busyMs = 0;
+      if (tracker) {
+        tracker.work = { faceLandmarkerCalls: 0, gazeModelCalls: 0, readbackBytes: 0, warpPixels: 0 };
+      }
       break;
 
     default:

@@ -55,7 +55,8 @@ export default function Summary({ report, onRestart }: { report: BenchmarkReport
             <tr className="border-b border-neutral-400 text-left">
               {[
                 "variant", "out fps", "in fps", "ticks/s", "CPU ms/s", "vs base", "main ms/s", "worker %", "ms/result",
-                "FLM", "prep", "gaze", "gpuRd", "tot", "p95", "face%", "Δgaze", "Δp95", "press", "LoAF", "tens+", "init s",
+                "FLM/s", "CNN/s", "RB MB/s", "warp Mpx/s",
+                "FLM", "prep", "gaze", "gpuRd", "tot", "p95", "face%", "Δgaze", "Δp95", "err", "err95", "press", "LoAF", "tens+", "init s",
               ].map((h) => <th key={h} className="px-1.5 py-0.5 font-semibold whitespace-nowrap">{h}</th>)}
             </tr>
           </thead>
@@ -64,7 +65,7 @@ export default function Summary({ report, onRestart }: { report: BenchmarkReport
               s.error ? (
                 <tr key={s.id} className="border-b border-neutral-200">
                   <td className="px-1.5">{s.label}</td>
-                  <td colSpan={21} className="px-1.5 text-red-600">{s.error}</td>
+                  <td colSpan={27} className="px-1.5 text-red-600">{s.error}</td>
                 </tr>
               ) : (
                 <tr key={s.id} className={`border-b border-neutral-200 ${s.id === "optimized" ? "bg-emerald-50 font-semibold" : ""}`}>
@@ -77,6 +78,10 @@ export default function Summary({ report, onRestart }: { report: BenchmarkReport
                   <td className="px-1.5">{f(s.mainMsPerSec, 0)}</td>
                   <td className="px-1.5">{f(s.workerBusyPct, 0)}</td>
                   <td className="px-1.5">{f(s.msPerResult)}</td>
+                  <td className="px-1.5">{f(s.flmPerSec)}</td>
+                  <td className="px-1.5">{f(s.gazePerSec)}</td>
+                  <td className="px-1.5">{f(s.readbackMBps)}</td>
+                  <td className="px-1.5">{f(s.warpMpixPerSec, 2)}</td>
                   <td className="px-1.5">{f(s.stageMean.faceLandmarker)}</td>
                   <td className="px-1.5">{f(s.stageMean.prepareInput)}</td>
                   <td className="px-1.5">{f(s.stageMean.blazeGaze)}</td>
@@ -86,6 +91,8 @@ export default function Summary({ report, onRestart }: { report: BenchmarkReport
                   <td className="px-1.5">{f(s.facePct, 0)}</td>
                   <td className="px-1.5">{f(s.fidelityMean, 2)}</td>
                   <td className="px-1.5">{f(s.fidelityP95, 2)}</td>
+                  <td className="px-1.5">{f(s.targetErr, 1)}</td>
+                  <td className="px-1.5">{f(s.targetErrP95, 1)}</td>
                   <td className="px-1.5">{s.pressureMax}</td>
                   <td className="px-1.5">{f(s.longFrameMsPerSec, 0)}</td>
                   <td className="px-1.5">{s.tensorGrowth}</td>
@@ -123,9 +130,12 @@ export default function Summary({ report, onRestart }: { report: BenchmarkReport
       )}
 
       <p className="mt-3 text-neutral-500 max-w-3xl font-sans text-[11px]">
-        CPU ms/s = main-thread capture + worker pipeline time per second (energy proxy; lower is better). Stage columns are mean ms per
+        CPU ms/s = main-thread capture + worker pipeline time per second (energy proxy; lower is better). FLM/s, CNN/s = model runs
+        per second; RB MB/s = pixel data copied from the GPU to the CPU per second; warp Mpx/s = eye-patch pixels produced on the CPU.
+        These four count work and do not depend on the device. Stage columns are mean ms per
         frame: FLM = MediaPipe face landmarks, prep = eye patch + head pose, gaze = BlazeGaze, gpuRd = GPU readback. Δgaze = mean distance
-        to the baseline's gaze at the same video time, in % of the screen. press = highest CPU pressure state seen (Chromium). LoAF =
+        to the baseline's displayed gaze over the clip, in % of the screen. err/err95 = displayed-gaze error to the target the person was
+        looking at in the clip, after the same least-squares calibration for every variant, in % of the screen. press = highest CPU pressure state seen (Chromium). LoAF =
         main-thread long-frame ms/s. tens+ = TF.js tensors leaked during the window.
       </p>
 

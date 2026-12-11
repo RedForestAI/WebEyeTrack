@@ -5,7 +5,7 @@ import { variantPlan, BASELINE, OPTIMIZED } from "./variants";
 import { runVariant } from "./runner";
 import type { VariantRun } from "./runner";
 import { summarize } from "./metrics";
-import type { VariantSummary } from "./metrics";
+import type { VariantSummary, Target } from "./metrics";
 import LiveTest from "./LiveTest";
 import type { LiveResult } from "./LiveTest";
 import Recorder from "./Recorder";
@@ -14,6 +14,7 @@ import Summary from "./Summary";
 
 const BASE = import.meta.env.BASE_URL; // e.g. /WebEyeTrack/
 const REFERENCE_CLIP = `${BASE}bench/reference.mp4`;
+const REFERENCE_TARGETS = `${BASE}bench/reference.targets.json`;
 
 type Mode = "quick" | "full";
 const TIMING: Record<Mode, { warmupSec: number; measureSec: number; cooldownSec: number }> = {
@@ -33,6 +34,8 @@ export interface BenchmarkReport {
   clip: ClipInfo["kind"];
   replay: VariantSummary[];
   live: LiveResult[];
+  // Window with the clip playing but no tracker, to subtract idle power
+  idle?: { wallStart: string; wallEnd: string };
   raw?: VariantRun[];
 }
 
@@ -52,6 +55,7 @@ export default function BenchmarkApp() {
   const [report, setReport] = useState<BenchmarkReport | null>(null);
   const [liveQueue, setLiveQueue] = useState<typeof BASELINE[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  const [targets, setTargets] = useState<Target[] | null>(null);
 
   useEffect(() => {
     collectDeviceInfo().then(setDevice);
@@ -61,9 +65,13 @@ export default function BenchmarkApp() {
       setClip({ src: override, kind: "local" });
       return;
     }
-    // Use the shared reference clip when it is deployed
+    // Use the shared reference clip (and its gaze targets) when deployed
     fetch(REFERENCE_CLIP, { method: "HEAD" })
       .then((r) => r.ok && (r.headers.get("content-type") ?? "").startsWith("video") && setClip({ src: REFERENCE_CLIP, kind: "reference" }))
+      .catch(() => undefined);
+    fetch(REFERENCE_TARGETS)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((t) => Array.isArray(t) && setTargets(t))
       .catch(() => undefined);
   }, []);
 
@@ -105,6 +113,23 @@ export default function BenchmarkApp() {
       if ((e as DOMException).name === "AbortError") { setStage("setup"); return; }
     }
 
+    // Idle window: same clip playing, no tracker (reference for power logs)
+    let idle: BenchmarkReport["idle"];
+    try {
+      setProgress({ variant: "Idle (clip only)", index: 0, total: plan.length, fraction: 0, phase: "measuring" });
+      const video = document.getElementById("replay-video") as HTMLVideoElement;
+      video.src = clip.src;
+      video.loop = true;
+      await video.play();
+      await new Promise((r) => setTimeout(r, timing.cooldownSec * 1000));
+      const wallStart = new Date().toISOString();
+      await new Promise((r) => setTimeout(r, Math.min(20, timing.measureSec) * 1000));
+      idle = { wallStart, wallEnd: new Date().toISOString() };
+      video.pause();
+    } catch {
+      idle = undefined;
+    }
+
     for (let i = 0; i < plan.length; i++) {
       const v = plan[i];
       setProgress({ variant: v.label, index: i + 1, total: plan.length, fraction: 0, phase: "starting" });
@@ -131,7 +156,9 @@ export default function BenchmarkApp() {
 
     const reference = runs.find((r) => r.variant.id === "baseline" && !r.error);
     const replay = runs.map((r) =>
-      r.error ? ({ id: r.variant.id, label: r.variant.label, error: r.error } as VariantSummary) : summarize(r, reference),
+      r.error
+        ? ({ id: r.variant.id, label: r.variant.label, error: r.error } as VariantSummary)
+        : summarize(r, reference, targets ?? undefined),
     );
     const rep: BenchmarkReport = {
       runId: randomId(),
@@ -140,6 +167,7 @@ export default function BenchmarkApp() {
       clip: clip.kind,
       replay,
       live: [],
+      idle,
       raw: runs,
     };
     setReport(rep);
@@ -168,6 +196,7 @@ export default function BenchmarkApp() {
 
   const onRecorded = useCallback((c: RecordedClip) => {
     setRecorded(c);
+    setTargets(c.trajectory);
     setRecording(false);
     setClip({ src: c.url, kind: "local" });
   }, []);

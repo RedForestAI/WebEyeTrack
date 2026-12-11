@@ -28,6 +28,8 @@ export interface VariantRun {
   videoFrames: number;          // frames the video element presented in the window
   pressure: Record<PressureState, number>;
   longFrameMs: number;          // main-thread long animation frame time in the window
+  wallStart: string;            // ISO clock time of the window (to align with power logs)
+  wallEnd: string;
   error?: string;
 }
 
@@ -135,6 +137,7 @@ export async function runVariant(variant: Variant, cfg: RunConfig): Promise<Vari
     const longFrames = watchLongFrames();
     collecting = true;
     const t0 = performance.now();
+    const wallStart = new Date().toISOString();
 
     const steps = Math.max(1, Math.round(cfg.measureSec * 2));
     for (let i = 0; i < steps; i++) {
@@ -144,6 +147,7 @@ export async function runVariant(variant: Variant, cfg: RunConfig): Promise<Vari
 
     collecting = false;
     const windowSec = (performance.now() - t0) / 1000;
+    const wallEnd = new Date().toISOString();
     const worker = await proxy.getWorkerStats();
     return {
       variant,
@@ -151,13 +155,15 @@ export async function runVariant(variant: Variant, cfg: RunConfig): Promise<Vari
       windowSec,
       samples,
       stageMs,
-      proxy: { ...proxy.stats },
+      proxy: proxy.getStats(),
       capture: { ...webcam.stats },
       worker,
       tensorsAtStart: startStats.numTensors,
       videoFrames: videoFrameCount(video) - frames0,
       pressure: pressure.stop(),
       longFrameMs: longFrames.stop(),
+      wallStart,
+      wallEnd,
     };
   } finally {
     proxy.dispose();

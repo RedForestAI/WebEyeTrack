@@ -1,6 +1,7 @@
 import WebcamClient from "./WebcamClient";
 import { GazeResult } from "./types";
 import { EfficiencyOptions, resolveOptions } from "./config";
+import { AdaptiveScheduler, eyeRectFromLandmarks } from "./scheduler";
 
 // @ts-ignore
 import WebEyeTrackWorker from "worker-loader?inline=no-fallback!./WebEyeTrackWorker.ts";
@@ -22,6 +23,10 @@ export interface ProxyStats {
   results: number;       // gaze results received
   gatedBusy: number;     // captures skipped because the worker was busy
   gatedFps: number;      // captures skipped by the maxFps cap
+  gatedAdaptive: number; // captures skipped by the adaptive scheduler
+  motionTriggers: number;
+  motionChecks: number;
+  motionBytes: number;   // bytes read back by the adaptive motion check
 }
 
 export interface WorkerStats {
@@ -29,6 +34,10 @@ export interface WorkerStats {
   processed: number;
   dropped: number;
   busyMs: number;
+  faceLandmarkerCalls: number;
+  gazeModelCalls: number;
+  readbackBytes: number;
+  warpPixels: number;
   numTensors: number;
   numBytes: number;
   backend: string;
@@ -43,10 +52,11 @@ export default class WebEyeTrackProxy {
   private lastPostTime = 0;
   private statsRequests = new Map<number, (s: WorkerStats) => void>();
   private nextStatsId = 1;
+  private scheduler: AdaptiveScheduler | null = null;
 
   public status: 'idle' | 'inference' | 'calib' = 'idle';
   public readonly options: EfficiencyOptions;
-  public stats: ProxyStats = { posted: 0, results: 0, gatedBusy: 0, gatedFps: 0 };
+  public stats: ProxyStats = this.emptyStats();
   // Resolves once the models are loaded and frames start flowing
   public ready: Promise<void>;
 
@@ -58,7 +68,10 @@ export default class WebEyeTrackProxy {
     // Configure frame capture on the main thread
     webcamClient.scheduler = this.options.frameScheduler;
     webcamClient.transport = this.options.frameTransport;
-    if (this.options.skipCaptureWhenBusy || this.options.maxFps > 0) {
+    if (this.options.adaptiveRate) {
+      this.scheduler = new AdaptiveScheduler(this.options.adaptive);
+    }
+    if (this.options.skipCaptureWhenBusy || this.options.maxFps > 0 || this.scheduler) {
       webcamClient.shouldCapture = () => this.shouldCapture();
     }
 
@@ -110,6 +123,14 @@ export default class WebEyeTrackProxy {
           this.inFlight = false;
           this.stats.results++;
           const gazeResult: GazeResult = mess.data.result;
+          if (this.scheduler) {
+            const r = gazeResult as GazeResult & { eyeRect?: any };
+            this.scheduler.onResult(
+              r.normPog[0], r.normPog[1], r.gazeState === 'open',
+              r.eyeRect ?? eyeRectFromLandmarks(r.facialLandmarks),
+              performance.now()
+            );
+          }
           this.onGazeResults(gazeResult);
           break;
 
@@ -167,7 +188,25 @@ export default class WebEyeTrackProxy {
       this.stats.gatedFps++;
       return false;
     }
+    if (this.scheduler && !this.scheduler.shouldRun(this.webcamClient.video, now)) {
+      this.stats.gatedAdaptive++;
+      return false;
+    }
     return true;
+  }
+
+  private emptyStats(): ProxyStats {
+    return { posted: 0, results: 0, gatedBusy: 0, gatedFps: 0, gatedAdaptive: 0, motionTriggers: 0, motionChecks: 0, motionBytes: 0 };
+  }
+
+  /** Counters, including the adaptive scheduler's. */
+  getStats(): ProxyStats {
+    if (this.scheduler) {
+      this.stats.motionTriggers = this.scheduler.stats.motionTriggers;
+      this.stats.motionChecks = this.scheduler.stats.motionChecks;
+      this.stats.motionBytes = this.scheduler.stats.motionChecks * 32 * 12 * 4;
+    }
+    return { ...this.stats };
   }
 
   /** Adds a calibration sample: the user is looking at (x, y), normalized to [-0.5, 0.5]. */
@@ -185,7 +224,10 @@ export default class WebEyeTrackProxy {
   }
 
   resetStats(): void {
-    this.stats = { posted: 0, results: 0, gatedBusy: 0, gatedFps: 0 };
+    this.stats = this.emptyStats();
+    if (this.scheduler) {
+      this.scheduler.stats = { inferences: 0, motionTriggers: 0, velocityHigh: 0, motionChecks: 0, motionMs: 0 };
+    }
     this.webcamClient.resetStats();
     this.worker.postMessage({ type: 'resetStats' });
   }

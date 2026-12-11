@@ -90,6 +90,14 @@ export default class WebEyeTrack {
   public clickTTL: number = 60; // Time-to-live for click points in seconds
   public readonly options: EfficiencyOptions;
 
+  // Hardware-independent work counters (for benchmarking)
+  public work = {
+    faceLandmarkerCalls: 0,  // MediaPipe FaceLandmarker invocations
+    gazeModelCalls: 0,       // BlazeGaze forward passes (inference only)
+    readbackBytes: 0,        // pixels read back from the GPU in the worker
+    warpPixels: 0,           // pixels written by the CPU eye-patch warp/crop
+  };
+
   constructor(
       maxPoints: number = 5,
       clickTTL: number = 60, // Time-to-live for click points in seconds
@@ -239,7 +247,10 @@ export default class WebEyeTrack {
     const faceRT = translateMatrix(result.facialTransformationMatrixes[0]);
 
     // First, extract the eye patch
-    const eyePatch = (this.options.eyePatchWarp === 'direct' || region)
+    const direct = this.options.eyePatchWarp === 'direct' || !!region;
+    // two-pass: 512x512 warp + strip crop + 512x128 resize; direct: 512x128
+    this.work.warpPixels += direct ? 512 * 128 : 512 * 512 + 512 * 128 + 512 * 128;
+    const eyePatch = direct
       ? obtainEyePatchDirect(frame, landmarks2d, undefined, undefined, undefined, region)
       : obtainEyePatch(
         frame,
@@ -378,6 +389,7 @@ export default class WebEyeTrack {
     }
     this.roiCtx.drawImage(bitmap, r.x, r.y, r.width, r.height, 0, 0, r.width, r.height);
     const pixels = this.roiCtx.getImageData(0, 0, r.width, r.height);
+    this.work.readbackBytes += r.width * r.height * 4;
     return [pixels, { x: r.x, y: r.y, fullWidth: w, fullHeight: h }];
   }
 
@@ -392,6 +404,7 @@ export default class WebEyeTrack {
 
   private async stepInner(input: ImageData | ImageBitmap, isBitmap: boolean, timestamp: number): Promise<GazeResult> {
     const tic1 = performance.now();
+    this.work.faceLandmarkerCalls++;
     let result = await this.faceLandmarkerClient.processFrame(input) as FaceLandmarkerResult | null;
     const tic2 = performance.now();
     // result = null; // For testing purposes, we can set result to null to simulate no face detected
@@ -468,6 +481,7 @@ export default class WebEyeTrack {
       const normalizedInputTensor = inputTensor.div(tf.scalar(255.0));
       const headVectorTensor = tf.tensor2d(headVector, [1, 3]);
       const faceOriginTensor = tf.tensor2d(faceOrigin3D, [1, 3]);
+      this.work.gazeModelCalls++;
       let outputTensor = this.blazeGaze.predict(normalizedInputTensor, headVectorTensor, faceOriginTensor);
       tf.dispose([inputTensor, normalizedInputTensor, headVectorTensor, faceOriginTensor]);
       const tic4 = performance.now();

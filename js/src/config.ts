@@ -1,3 +1,5 @@
+import { AdaptiveRateOptions } from './scheduler';
+
 // Runtime options controlling WebEyeTrack's compute/energy behaviour.
 //
 // Every optimization is an independent switch so it can be measured in
@@ -45,6 +47,11 @@ export interface EfficiencyOptions {
 
   // Upper bound on inference rate, in Hz. 0 means no cap.
   maxFps: number;
+
+  // Gaze-aware adaptive inference rate (see scheduler.ts): low rate during
+  // fixations, full rate when gaze or the eye region moves.
+  adaptiveRate: boolean;
+  adaptive?: Partial<AdaptiveRateOptions>;
 }
 
 export const BASELINE_OPTIONS: EfficiencyOptions = {
@@ -57,6 +64,7 @@ export const BASELINE_OPTIONS: EfficiencyOptions = {
   gpuReadback: 'sync',
   slimResults: false,
   maxFps: 0,
+  adaptiveRate: false,
 };
 
 export const OPTIMIZED_OPTIONS: EfficiencyOptions = {
@@ -66,9 +74,18 @@ export const OPTIMIZED_OPTIONS: EfficiencyOptions = {
   mediapipeRunningMode: 'VIDEO',
   mediapipeBlendshapes: false,
   eyePatchWarp: 'direct',
-  gpuReadback: 'async',
+  // Async readback measured slower than sync in the worker (the readback
+  // wait grew from ~6.5 to ~10 ms per frame), so it stays off.
+  gpuReadback: 'sync',
   slimResults: true,
   maxFps: 0,
+  adaptiveRate: false,
+};
+
+// OPTIMIZED_OPTIONS plus gaze-aware adaptive inference rate.
+export const ADAPTIVE_OPTIONS: EfficiencyOptions = {
+  ...OPTIMIZED_OPTIONS,
+  adaptiveRate: true,
 };
 
 export function resolveOptions(options?: Partial<EfficiencyOptions>): EfficiencyOptions {

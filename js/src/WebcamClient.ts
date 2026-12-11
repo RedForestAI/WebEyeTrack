@@ -7,8 +7,10 @@ export interface CaptureStats {
     ticks: number;        // scheduler callbacks fired
     captures: number;     // frames actually captured (readback / bitmap)
     skipped: number;      // ticks where shouldCapture() said no
+    gateMs: number;       // main-thread time spent in shouldCapture()
     captureMs: number;    // main-thread time spent capturing frames
     callbackMs: number;   // main-thread time spent in the frame callback
+    readbackBytes: number; // pixels read back from the GPU on the main thread
 }
 
 export default class WebcamClient {
@@ -27,7 +29,7 @@ export default class WebcamClient {
     // (expensive) capture for this tick entirely.
     public shouldCapture?: () => boolean;
 
-    public stats: CaptureStats = { ticks: 0, captures: 0, skipped: 0, captureMs: 0, callbackMs: 0 };
+    public stats: CaptureStats = { ticks: 0, captures: 0, skipped: 0, gateMs: 0, captureMs: 0, callbackMs: 0, readbackBytes: 0 };
 
     constructor(videoElementId: string) {
         const videoElement = document.getElementById(videoElementId) as HTMLVideoElement;
@@ -118,7 +120,7 @@ export default class WebcamClient {
     }
 
     resetStats(): void {
-        this.stats = { ticks: 0, captures: 0, skipped: 0, captureMs: 0, callbackMs: 0 };
+        this.stats = { ticks: 0, captures: 0, skipped: 0, gateMs: 0, captureMs: 0, callbackMs: 0, readbackBytes: 0 };
     }
 
     private async _capture(): Promise<FrameInput> {
@@ -146,10 +148,15 @@ export default class WebcamClient {
             if (!this.videoElement || this.videoElement.paused || this.videoElement.ended) return;
             this.stats.ticks++;
 
-            if (this.shouldCapture && !this.shouldCapture()) {
-                this.stats.skipped++;
-                schedule();
-                return;
+            if (this.shouldCapture) {
+                const g0 = performance.now();
+                const ok = this.shouldCapture();
+                this.stats.gateMs += performance.now() - g0;
+                if (!ok) {
+                    this.stats.skipped++;
+                    schedule();
+                    return;
+                }
             }
 
             // No decoded frame yet (e.g. just after a replayed video loops)
@@ -171,6 +178,10 @@ export default class WebcamClient {
             const t1 = performance.now();
             this.stats.captures++;
             this.stats.captureMs += t1 - t0;
+            if (this.transport === 'imagedata') {
+                // getImageData copies the whole frame from the GPU
+                this.stats.readbackBytes += this.videoElement.videoWidth * this.videoElement.videoHeight * 4;
+            }
 
             // Call the frame callback if provided
             if (this.frameCallback) {
