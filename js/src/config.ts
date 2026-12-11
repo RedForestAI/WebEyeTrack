@@ -1,0 +1,76 @@
+// Runtime options controlling WebEyeTrack's compute/energy behaviour.
+//
+// Every optimization is an independent switch so it can be measured in
+// isolation (ablation). BASELINE_OPTIONS reproduces the original
+// implementation exactly (the one released with the ECCV paper, commit
+// 75fbd2f); OPTIMIZED_OPTIONS turns every improvement on.
+
+export interface EfficiencyOptions {
+  // How the main thread schedules frame capture.
+  //  'raf'  - requestAnimationFrame: runs at the display refresh rate
+  //           (60-120 Hz), even when the camera has not produced a new frame.
+  //  'rvfc' - requestVideoFrameCallback: runs once per new camera frame.
+  frameScheduler: 'raf' | 'rvfc';
+
+  // Skip the per-frame GPU->CPU readback (drawImage + getImageData) when the
+  // worker is still busy with a previous frame and would drop this one anyway.
+  skipCaptureWhenBusy: boolean;
+
+  // How a frame is handed to the worker.
+  //  'imagedata'   - full-frame getImageData on the main thread (CPU copy).
+  //  'imagebitmap' - createImageBitmap on the main thread (no CPU readback);
+  //                  the worker reads back only the face region it needs.
+  frameTransport: 'imagedata' | 'imagebitmap';
+
+  // MediaPipe FaceLandmarker running mode. 'VIDEO' tracks the face between
+  // frames and only re-runs the face detector when tracking is lost.
+  mediapipeRunningMode: 'IMAGE' | 'VIDEO';
+
+  // Whether MediaPipe also runs its blendshape model (unused for gaze).
+  mediapipeBlendshapes: boolean;
+
+  // How the eye patch is produced from the frame.
+  //  'two-pass' - warp the face to 512x512, crop the eye strip, warp again.
+  //  'direct'   - compose the transforms and warp straight to 512x128.
+  eyePatchWarp: 'two-pass' | 'direct';
+
+  // How the gaze prediction is read back from the GPU.
+  //  'sync'  - arraySync(): blocks the worker until the GPU finishes.
+  //  'async' - data(): yields while the GPU finishes.
+  gpuReadback: 'sync' | 'async';
+
+  // Only send the gaze point, state and timings back to the main thread
+  // (no landmarks, blendshapes or eye-patch pixels).
+  slimResults: boolean;
+
+  // Upper bound on inference rate, in Hz. 0 means no cap.
+  maxFps: number;
+}
+
+export const BASELINE_OPTIONS: EfficiencyOptions = {
+  frameScheduler: 'raf',
+  skipCaptureWhenBusy: false,
+  frameTransport: 'imagedata',
+  mediapipeRunningMode: 'IMAGE',
+  mediapipeBlendshapes: true,
+  eyePatchWarp: 'two-pass',
+  gpuReadback: 'sync',
+  slimResults: false,
+  maxFps: 0,
+};
+
+export const OPTIMIZED_OPTIONS: EfficiencyOptions = {
+  frameScheduler: 'rvfc',
+  skipCaptureWhenBusy: true,
+  frameTransport: 'imagebitmap',
+  mediapipeRunningMode: 'VIDEO',
+  mediapipeBlendshapes: false,
+  eyePatchWarp: 'direct',
+  gpuReadback: 'async',
+  slimResults: true,
+  maxFps: 0,
+};
+
+export function resolveOptions(options?: Partial<EfficiencyOptions>): EfficiencyOptions {
+  return { ...BASELINE_OPTIONS, ...(options ?? {}) };
+}

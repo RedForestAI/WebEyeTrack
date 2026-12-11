@@ -14,11 +14,15 @@ import {
   estimateFaceWidth, 
   getHeadVector, 
   obtainEyePatch, 
+  obtainEyePatchDirect,
+  eyePatchSourceRect,
+  FrameRegion,
   computeEAR,
   computeAffineMatrixML,
   applyAffineMatrix
 } from "./utils/mathUtils";
 import { KalmanFilter2D } from "./utils/filter";
+import { EfficiencyOptions, resolveOptions } from "./config";
 
 // Reference
 // https://mediapipe-studio.webapps.google.com/demo/face_landmarker
@@ -62,6 +66,8 @@ export default class WebEyeTrack {
   private intrinsicsMatrix: Matrix = new Matrix(3, 3);
   private affineMatrix: tf.Tensor | null = null;
   private kalmanFilter: KalmanFilter2D;
+  private roiCanvas: OffscreenCanvas | null = null;
+  private roiCtx: OffscreenCanvasRenderingContext2D | null = null;
 
   // Public variables
   public loaded: boolean = false;
@@ -82,11 +88,14 @@ export default class WebEyeTrack {
   // Configuration
   public maxPoints: number = 5;
   public clickTTL: number = 60; // Time-to-live for click points in seconds
+  public readonly options: EfficiencyOptions;
 
   constructor(
       maxPoints: number = 5,
-      clickTTL: number = 60 // Time-to-live for click points in seconds
+      clickTTL: number = 60, // Time-to-live for click points in seconds
+      options?: Partial<EfficiencyOptions>
     ) {
+    this.options = resolveOptions(options);
 
     // Initialize services
     this.blazeGaze = new BlazeGaze();
@@ -99,7 +108,10 @@ export default class WebEyeTrack {
   }
 
   async initialize(baseUrl?: string): Promise<void> {
-    await this.faceLandmarkerClient.initialize();
+    await this.faceLandmarkerClient.initialize({
+      runningMode: this.options.mediapipeRunningMode,
+      outputFaceBlendshapes: this.options.mediapipeBlendshapes,
+    });
     await this.blazeGaze.loadModel(baseUrl);
     this.loaded = true;
   }
@@ -191,11 +203,16 @@ export default class WebEyeTrack {
     return faceOrigin3D;
   }
 
-  prepareInput(frame: ImageData, result: FaceLandmarkerResult):  [ImageData, number[], number[]] {
+  prepareInput(
+    frame: ImageData,
+    result: FaceLandmarkerResult,
+    region?: FrameRegion
+  ):  [ImageData, number[], number[]] {
 
-    // Get the dimensions of the video frame
-    const width = frame.width;
-    const height = frame.height;
+    // Get the dimensions of the video frame (the full frame, even when only a
+    // region of it was read back)
+    const width = region ? region.fullWidth : frame.width;
+    const height = region ? region.fullHeight : frame.height;
 
     // If perspective matrix is not set, initialize it
     if (!this.perspectiveMatrixSet) {
@@ -222,14 +239,16 @@ export default class WebEyeTrack {
     const faceRT = translateMatrix(result.facialTransformationMatrixes[0]);
 
     // First, extract the eye patch
-    const eyePatch = obtainEyePatch(
-      frame,
-      landmarks2d,
-    );
+    const eyePatch = (this.options.eyePatchWarp === 'direct' || region)
+      ? obtainEyePatchDirect(frame, landmarks2d, undefined, undefined, undefined, region)
+      : obtainEyePatch(
+        frame,
+        landmarks2d,
+      );
 
     // Second, compute the face origin in 3D space
     const face_origin_3d = this.computeFaceOrigin3D(
-      frame,
+      { width, height } as ImageData,
       landmarks.map((l: NormalizedLandmark) => [l.x, l.y]),
       landmarks2d,
       faceRT
@@ -340,9 +359,40 @@ export default class WebEyeTrack {
     });
   }
 
-  async step(frame: ImageData, timestamp: number): Promise<GazeResult> {
+  // Reads back only the part of an ImageBitmap frame the eye-patch warp needs.
+  private readFaceRegion(bitmap: ImageBitmap, result: FaceLandmarkerResult): [ImageData, FrameRegion] {
+    const w = bitmap.width;
+    const h = bitmap.height;
+    const landmarks2d: Point[] = result.faceLandmarks[0].map((l: NormalizedLandmark) => [
+      Math.floor(l.x * w),
+      Math.floor(l.y * h),
+    ]);
+    const r = eyePatchSourceRect(landmarks2d, w, h);
+    if (!this.roiCanvas || !this.roiCtx) {
+      this.roiCanvas = new OffscreenCanvas(r.width, r.height);
+      this.roiCtx = this.roiCanvas.getContext('2d', { willReadFrequently: true }) as OffscreenCanvasRenderingContext2D;
+    }
+    if (this.roiCanvas.width < r.width || this.roiCanvas.height < r.height) {
+      this.roiCanvas.width = Math.max(this.roiCanvas.width, r.width);
+      this.roiCanvas.height = Math.max(this.roiCanvas.height, r.height);
+    }
+    this.roiCtx.drawImage(bitmap, r.x, r.y, r.width, r.height, 0, 0, r.width, r.height);
+    const pixels = this.roiCtx.getImageData(0, 0, r.width, r.height);
+    return [pixels, { x: r.x, y: r.y, fullWidth: w, fullHeight: h }];
+  }
+
+  async step(input: ImageData | ImageBitmap, timestamp: number): Promise<GazeResult> {
+    const isBitmap = typeof ImageBitmap !== 'undefined' && input instanceof ImageBitmap;
+    try {
+      return await this.stepInner(input, isBitmap, timestamp);
+    } finally {
+      if (isBitmap) (input as ImageBitmap).close();
+    }
+  }
+
+  private async stepInner(input: ImageData | ImageBitmap, isBitmap: boolean, timestamp: number): Promise<GazeResult> {
     const tic1 = performance.now();
-    let result = await this.faceLandmarkerClient.processFrame(frame) as FaceLandmarkerResult | null;
+    let result = await this.faceLandmarkerClient.processFrame(input) as FaceLandmarkerResult | null;
     const tic2 = performance.now();
     // result = null; // For testing purposes, we can set result to null to simulate no face detected
     if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) {
@@ -361,14 +411,20 @@ export default class WebEyeTrack {
           prepareInput: 0,
           blazeGaze: 0,
           kalmanFilter: 0,
-          total: 0
+          total: tic2 - tic1
         },
         timestamp: timestamp // Include the timestamp
       };
     }
 
     // Perform preprocessing to obtain the eye patch, head_vector, and face_origin_3d
-    const [eyePatch, headVector, faceOrigin3D] = this.prepareInput(frame, result);
+    let eyePatch: ImageData, headVector: number[], faceOrigin3D: number[];
+    if (isBitmap) {
+      const [pixels, region] = this.readFaceRegion(input as ImageBitmap, result);
+      [eyePatch, headVector, faceOrigin3D] = this.prepareInput(pixels, result, region);
+    } else {
+      [eyePatch, headVector, faceOrigin3D] = this.prepareInput(input as ImageData, result);
+    }
     const tic3 = performance.now();
 
     // Compute the EAR ratio to determine if the eyes are open or closed
@@ -428,8 +484,15 @@ export default class WebEyeTrack {
       return [outputTensor, tic4];
     });
 
-    const normPog = predNormPog.arraySync() as number[][];
+    let normPog: number[][];
+    if (this.options.gpuReadback === 'async') {
+      const flat = await predNormPog.data();
+      normPog = [[flat[0], flat[1]]];
+    } else {
+      normPog = predNormPog.arraySync() as number[][];
+    }
     tf.dispose(predNormPog);
+    const ticReadback = performance.now();
 
     // Apply Kalman filter to smooth the gaze point
     const kalmanOutput = this.kalmanFilter.step(normPog[0]);
@@ -444,7 +507,8 @@ export default class WebEyeTrack {
       faceLandmarker: tic2 - tic1,
       prepareInput: tic3 - tic2,
       blazeGaze: tic4 - tic3,
-      kalmanFilter: tic5 - tic4,
+      gpuReadback: ticReadback - tic4,
+      kalmanFilter: tic5 - ticReadback,
       total: tic5 - tic1
     };
 
