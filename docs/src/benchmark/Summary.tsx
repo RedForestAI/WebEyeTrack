@@ -55,8 +55,8 @@ export default function Summary({ report, onRestart }: { report: BenchmarkReport
             <tr className="border-b border-neutral-400 text-left">
               {[
                 "variant", "out fps", "in fps", "ticks/s", "CPU ms/s", "vs base", "main ms/s", "worker %", "ms/result",
-                "FLM/s", "CNN/s", "RB MB/s", "warp Mpx/s",
-                "FLM", "prep", "gaze", "gpuRd", "tot", "p95", "face%", "Δgaze", "Δp95", "err", "err95", "press", "LoAF", "tens+", "init s",
+                "FLM/s", "CNN/s", "reuse%", "guard/s", "RB MB/s", "warp Mpx/s",
+                "FLM", "prep", "gaze", "gpuRd", "tot", "p95", "face%", "Δgaze", "Δp95", "err", "err95", "lag s", "lag90", "press", "LoAF", "tens+", "init s",
               ].map((h) => <th key={h} className="px-1.5 py-0.5 font-semibold whitespace-nowrap">{h}</th>)}
             </tr>
           </thead>
@@ -65,7 +65,7 @@ export default function Summary({ report, onRestart }: { report: BenchmarkReport
               s.error ? (
                 <tr key={s.id} className="border-b border-neutral-200">
                   <td className="px-1.5">{s.label}</td>
-                  <td colSpan={27} className="px-1.5 text-red-600">{s.error}</td>
+                  <td colSpan={31} className="px-1.5 text-red-600">{s.error}</td>
                 </tr>
               ) : (
                 <tr key={s.id} className={`border-b border-neutral-200 ${s.id === "optimized" ? "bg-emerald-50 font-semibold" : ""}`}>
@@ -80,6 +80,8 @@ export default function Summary({ report, onRestart }: { report: BenchmarkReport
                   <td className="px-1.5">{f(s.msPerResult)}</td>
                   <td className="px-1.5">{f(s.flmPerSec)}</td>
                   <td className="px-1.5">{f(s.gazePerSec)}</td>
+                  <td className="px-1.5">{f(s.flmReusePct, 0)}</td>
+                  <td className="px-1.5">{f(s.flmGuardPerSec)}</td>
                   <td className="px-1.5">{f(s.readbackMBps)}</td>
                   <td className="px-1.5">{f(s.warpMpixPerSec, 2)}</td>
                   <td className="px-1.5">{f(s.stageMean.faceLandmarker)}</td>
@@ -93,6 +95,8 @@ export default function Summary({ report, onRestart }: { report: BenchmarkReport
                   <td className="px-1.5">{f(s.fidelityP95, 2)}</td>
                   <td className="px-1.5">{f(s.targetErr, 1)}</td>
                   <td className="px-1.5">{f(s.targetErrP95, 1)}</td>
+                  <td className="px-1.5">{f(s.lagMedian, 2)}</td>
+                  <td className="px-1.5">{f(s.lagP90, 2)}</td>
                   <td className="px-1.5">{s.pressureMax}</td>
                   <td className="px-1.5">{f(s.longFrameMsPerSec, 0)}</td>
                   <td className="px-1.5">{s.tensorGrowth}</td>

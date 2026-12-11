@@ -102,7 +102,7 @@ self.onmessage = async (e) => {
       stats.dropped = 0;
       stats.busyMs = 0;
       if (tracker) {
-        tracker.work = { faceLandmarkerCalls: 0, gazeModelCalls: 0, readbackBytes: 0, warpPixels: 0 };
+        for (const k of Object.keys(tracker.work) as (keyof typeof tracker.work)[]) tracker.work[k] = 0;
       }
       break;
 

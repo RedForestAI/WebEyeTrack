@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { collectDeviceInfo } from "./device";
 import type { DeviceInfo } from "./device";
 import { variantPlan, BASELINE, OPTIMIZED } from "./variants";
+import type { PlanMode } from "./variants";
 import { runVariant } from "./runner";
 import type { VariantRun } from "./runner";
 import { summarize } from "./metrics";
@@ -16,10 +17,11 @@ const BASE = import.meta.env.BASE_URL; // e.g. /WebEyeTrack/
 const REFERENCE_CLIP = `${BASE}bench/reference.mp4`;
 const REFERENCE_TARGETS = `${BASE}bench/reference.targets.json`;
 
-type Mode = "quick" | "full";
+type Mode = PlanMode;
 const TIMING: Record<Mode, { warmupSec: number; measureSec: number; cooldownSec: number }> = {
   quick: { warmupSec: 5, measureSec: 20, cooldownSec: 5 },
   full: { warmupSec: 5, measureSec: 30, cooldownSec: 10 },
+  rates: { warmupSec: 5, measureSec: 30, cooldownSec: 10 },
 };
 
 export interface ClipInfo {
@@ -252,9 +254,11 @@ export default function BenchmarkApp() {
           <div className="text-sm grid gap-1">
             Length
             <label className="flex gap-2"><input type="radio" checked={mode === "quick"} onChange={() => setMode("quick")} />
-              Quick: baseline, optimized, baseline again (~2 min)</label>
+              Quick: baseline, optimized, adaptive, landmarks at 5 Hz, baseline again (~3 min)</label>
+            <label className="flex gap-2"><input type="radio" checked={mode === "rates"} onChange={() => setMode("rates")} />
+              Rates: inference-rate strategies only (~8 min)</label>
             <label className="flex gap-2"><input type="radio" checked={mode === "full"} onChange={() => setMode("full")} />
-              Full: every optimization on its own too (~9 min)</label>
+              Full: every optimization on its own too (~14 min)</label>
           </div>
           <label className="flex gap-2 text-sm">
             <input type="checkbox" checked={doLive} onChange={(e) => setDoLive(e.target.checked)} />

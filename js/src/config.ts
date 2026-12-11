@@ -52,6 +52,20 @@ export interface EfficiencyOptions {
   // fixations, full rate when gaze or the eye region moves.
   adaptiveRate: boolean;
   adaptive?: Partial<AdaptiveRateOptions>;
+
+  // Rate of the MediaPipe face-landmark stage, in Hz. 0 runs it on every
+  // processed frame (original behaviour). Above 0, frames in between reuse the
+  // latest landmarks to crop the eye patch from the *current* frame and still
+  // run BlazeGaze, so gaze keeps the full frame rate while the (more costly)
+  // landmark model runs at landmarkHz.
+  landmarkHz: number;
+
+  // With landmarkHz > 0: re-run the landmark model early when the cropped eye
+  // region changes a lot since the last landmark run (head motion, blink).
+  landmarkGuard: boolean;
+  // Mean absolute grey-level difference (0-255) of a 16x8 thumbnail of the
+  // eye region that counts as "changed".
+  landmarkGuardThreshold?: number;
 }
 
 export const BASELINE_OPTIONS: EfficiencyOptions = {
@@ -65,6 +79,8 @@ export const BASELINE_OPTIONS: EfficiencyOptions = {
   slimResults: false,
   maxFps: 0,
   adaptiveRate: false,
+  landmarkHz: 0,
+  landmarkGuard: false,
 };
 
 export const OPTIMIZED_OPTIONS: EfficiencyOptions = {
@@ -80,6 +96,8 @@ export const OPTIMIZED_OPTIONS: EfficiencyOptions = {
   slimResults: true,
   maxFps: 0,
   adaptiveRate: false,
+  landmarkHz: 0,
+  landmarkGuard: false,
 };
 
 // OPTIMIZED_OPTIONS plus gaze-aware adaptive inference rate.

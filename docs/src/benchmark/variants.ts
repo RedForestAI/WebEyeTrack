@@ -62,6 +62,23 @@ export const ADAPTIVE_NO_MOTION: Variant = {
   options: { ...ADAPTIVE_OPTIONS, adaptive: { motionTrigger: false } },
 };
 
+// Landmark model at a reduced rate; BlazeGaze still runs on every frame,
+// cropping the eye patch from the current frame with the latest landmarks.
+const flm = (hz: number, guard = false): Variant => ({
+  id: `flm${hz}${guard ? "-guard" : ""}`,
+  label: `Opt+FLM${hz}${guard ? "G" : ""}`,
+  description: `Optimized, face landmarks at ${hz} Hz${guard ? " (re-run early when the eye region changes)" : ""}, gaze CNN every frame.`,
+  options: { ...OPTIMIZED_OPTIONS, landmarkHz: hz, landmarkGuard: guard },
+});
+export const LANDMARK_RATES: Variant[] = [flm(3), flm(5), flm(10), flm(5, true)];
+
+export const ADAPTIVE_FLM5: Variant = {
+  id: "adaptive-flm5",
+  label: "Opt+Adapt+FLM5G",
+  description: "Adaptive rate plus face landmarks at 5 Hz with the guard.",
+  options: { ...ADAPTIVE_OPTIONS, landmarkHz: 5, landmarkGuard: true },
+};
+
 export const BASELINE_REPEAT: Variant = {
   ...BASELINE,
   id: "baseline-2",
@@ -69,7 +86,11 @@ export const BASELINE_REPEAT: Variant = {
   description: "Baseline again, to detect thermal drift over the session.",
 };
 
-export function variantPlan(mode: "quick" | "full"): Variant[] {
-  if (mode === "quick") return [BASELINE, OPTIMIZED, ADAPTIVE, BASELINE_REPEAT];
-  return [BASELINE, ...ABLATIONS, OPTIMIZED, CAPPED, ADAPTIVE_NO_MOTION, ADAPTIVE, BASELINE_REPEAT];
+export type PlanMode = "quick" | "full" | "rates";
+
+export function variantPlan(mode: PlanMode): Variant[] {
+  if (mode === "quick") return [BASELINE, OPTIMIZED, ADAPTIVE, LANDMARK_RATES[3], BASELINE_REPEAT];
+  // Rate-control study only (no single-flag ablations)
+  if (mode === "rates") return [BASELINE, OPTIMIZED, CAPPED, ADAPTIVE, ...LANDMARK_RATES, ADAPTIVE_FLM5, BASELINE_REPEAT];
+  return [BASELINE, ...ABLATIONS, OPTIMIZED, CAPPED, ADAPTIVE_NO_MOTION, ADAPTIVE, ...LANDMARK_RATES, ADAPTIVE_FLM5, BASELINE_REPEAT];
 }

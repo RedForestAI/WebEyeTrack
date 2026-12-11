@@ -38,6 +38,8 @@ export interface WorkerStats {
   gazeModelCalls: number;
   readbackBytes: number;
   warpPixels: number;
+  landmarkReuses?: number;
+  landmarkGuardTriggers?: number;
   numTensors: number;
   numBytes: number;
   backend: string;

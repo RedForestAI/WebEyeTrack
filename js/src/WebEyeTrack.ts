@@ -33,6 +33,34 @@ interface SupportX {
   faceOrigins3D: tf.Tensor;
 }
 
+// Mean-of-samples grey thumbnail (outW x outH) of a rectangle of an image.
+function regionThumb(img: ImageData, x: number, y: number, w: number, h: number, outW = 16, outH = 8): Float32Array {
+  const out = new Float32Array(outW * outH);
+  const d = img.data;
+  const S = 3; // samples per cell side
+  for (let j = 0; j < outH; j++) {
+    for (let i = 0; i < outW; i++) {
+      let sum = 0;
+      for (let b = 0; b < S; b++) {
+        const py = Math.min(img.height - 1, Math.max(0, Math.floor(y + ((j + (b + 0.5) / S) * h) / outH)));
+        for (let a = 0; a < S; a++) {
+          const px = Math.min(img.width - 1, Math.max(0, Math.floor(x + ((i + (a + 0.5) / S) * w) / outW)));
+          const k = (py * img.width + px) * 4;
+          sum += 0.299 * d[k] + 0.587 * d[k + 1] + 0.114 * d[k + 2];
+        }
+      }
+      out[j * outW + i] = sum / (S * S);
+    }
+  }
+  return out;
+}
+
+function meanAbsDiff(a: Float32Array, b: Float32Array): number {
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
+  return s / a.length;
+}
+
 function generateSupport(
   eyePatches: ImageData[],
   headVectors: number[][],
@@ -69,6 +97,11 @@ export default class WebEyeTrack {
   private roiCanvas: OffscreenCanvas | null = null;
   private roiCtx: OffscreenCanvasRenderingContext2D | null = null;
 
+  // Landmark reuse (options.landmarkHz > 0)
+  private cachedLandmarks: FaceLandmarkerResult | null = null;
+  private lastLandmarkTime = -Infinity;
+  private guardRef: Float32Array | null = null;
+
   // Public variables
   public loaded: boolean = false;
   public latestMouseClick: { x: number, y: number, timestamp: number } | null = null;
@@ -96,6 +129,8 @@ export default class WebEyeTrack {
     gazeModelCalls: 0,       // BlazeGaze forward passes (inference only)
     readbackBytes: 0,        // pixels read back from the GPU in the worker
     warpPixels: 0,           // pixels written by the CPU eye-patch warp/crop
+    landmarkReuses: 0,       // frames that reused earlier landmarks
+    landmarkGuardTriggers: 0 // early landmark runs forced by the guard
   };
 
   constructor(
@@ -402,10 +437,61 @@ export default class WebEyeTrack {
     }
   }
 
+  // Runs the face-landmark model, or reuses the latest landmarks when
+  // options.landmarkHz says it is not due yet.
+  private async landmarks(input: ImageData | ImageBitmap, isBitmap: boolean, now: number):
+      Promise<{ result: FaceLandmarkerResult | null, pixels?: ImageData, region?: FrameRegion, ran: boolean }> {
+    const hz = this.options.landmarkHz;
+    const cached = this.cachedLandmarks;
+    if (hz > 0 && cached && now - this.lastLandmarkTime < 1000 / hz) {
+      // Read the eye region of the current frame using the cached landmarks
+      const [pixels, region] = isBitmap
+        ? this.readFaceRegion(input as ImageBitmap, cached)
+        : [input as ImageData, undefined];
+      if (!this.options.landmarkGuard || !this.guardRef) {
+        this.work.landmarkReuses++;
+        return { result: cached, pixels, region, ran: false };
+      }
+      const thumb = this.guardThumb(pixels, region, cached);
+      const diff = meanAbsDiff(thumb, this.guardRef);
+      if (diff <= (this.options.landmarkGuardThreshold ?? 10)) {
+        this.work.landmarkReuses++;
+        return { result: cached, pixels, region, ran: false };
+      }
+      this.work.landmarkGuardTriggers++;
+    }
+
+    this.work.faceLandmarkerCalls++;
+    const result = await this.faceLandmarkerClient.processFrame(input) as FaceLandmarkerResult | null;
+    const found = !!result?.faceLandmarks?.length;
+    this.cachedLandmarks = found ? result : null;
+    this.lastLandmarkTime = now;
+    this.guardRef = null;
+    if (!found) return { result, ran: true };
+    let pixels: ImageData | undefined, region: FrameRegion | undefined;
+    if (isBitmap) [pixels, region] = this.readFaceRegion(input as ImageBitmap, result!);
+    if (hz > 0 && this.options.landmarkGuard) {
+      this.guardRef = this.guardThumb(pixels ?? (input as ImageData), region, result!);
+    }
+    return { result, pixels, region, ran: true };
+  }
+
+  // 16x8 grey thumbnail of the eye-patch source rectangle (frame coordinates
+  // taken from the given landmarks; the image may be a region of the frame).
+  private guardThumb(img: ImageData, region: FrameRegion | undefined, result: FaceLandmarkerResult): Float32Array {
+    const fw = region ? region.fullWidth : img.width;
+    const fh = region ? region.fullHeight : img.height;
+    const ox = region ? region.x : 0;
+    const oy = region ? region.y : 0;
+    const lm: Point[] = result.faceLandmarks[0].map((l: NormalizedLandmark) => [Math.floor(l.x * fw), Math.floor(l.y * fh)]);
+    const r = eyePatchSourceRect(lm, fw, fh);
+    return regionThumb(img, r.x - ox, r.y - oy, r.width, r.height);
+  }
+
   private async stepInner(input: ImageData | ImageBitmap, isBitmap: boolean, timestamp: number): Promise<GazeResult> {
     const tic1 = performance.now();
-    this.work.faceLandmarkerCalls++;
-    let result = await this.faceLandmarkerClient.processFrame(input) as FaceLandmarkerResult | null;
+    const lm = await this.landmarks(input, isBitmap, tic1);
+    let result = lm.result;
     const tic2 = performance.now();
     // result = null; // For testing purposes, we can set result to null to simulate no face detected
     if (!result || !result.faceLandmarks || result.faceLandmarks.length === 0) {
@@ -433,8 +519,7 @@ export default class WebEyeTrack {
     // Perform preprocessing to obtain the eye patch, head_vector, and face_origin_3d
     let eyePatch: ImageData, headVector: number[], faceOrigin3D: number[];
     if (isBitmap) {
-      const [pixels, region] = this.readFaceRegion(input as ImageBitmap, result);
-      [eyePatch, headVector, faceOrigin3D] = this.prepareInput(pixels, result, region);
+      [eyePatch, headVector, faceOrigin3D] = this.prepareInput(lm.pixels!, result, lm.region);
     } else {
       [eyePatch, headVector, faceOrigin3D] = this.prepareInput(input as ImageData, result);
     }

@@ -32,6 +32,10 @@ export interface VariantSummary {
   targetErr: number | null;     // displayed-gaze error to the on-screen target, % of screen
   targetErrP95: number | null;
   motionTriggers: number;
+  flmReusePct: number;      // share of gaze frames that reused earlier landmarks
+  flmGuardPerSec: number;   // early landmark runs forced by the guard
+  lagMedian: number | null; // target-transition lag (s): median over transitions
+  lagP90: number | null;
   wallStart: string;
   wallEnd: string;
 }
@@ -89,7 +93,7 @@ function fidelity(run: GazeSample[], ref: GazeSample[], targets?: Target[]): num
 // Least-squares affine map from gaze to target (a post-hoc calibration, the
 // same for every variant), then the error of the displayed gaze to the
 // on-screen target, in % of the screen.
-function targetError(run: GazeSample[], targets: Target[]): number[] {
+function fitTargets(run: GazeSample[], targets: Target[]): { errors: number[], M: number[][] } | null {
   const held = makeHeld(run);
   const pairs: [number, number, number, number][] = [];
   for (const t of videoGrid(run, targets)) {
@@ -97,7 +101,7 @@ function targetError(run: GazeSample[], targets: Target[]): number[] {
     const g = tg && held(t);
     if (tg && g) pairs.push([g.x, g.y, tg.x - 0.5, tg.y - 0.5]);
   }
-  if (pairs.length < 10) return [];
+  if (pairs.length < 10) return null;
   // Normal equations for [x y 1] * M = [tx ty]
   const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
   const B = [[0, 0], [0, 0], [0, 0]];
@@ -110,12 +114,42 @@ function targetError(run: GazeSample[], targets: Target[]): number[] {
     }
   }
   const M = solve3(A, B);
-  if (!M) return [];
-  return pairs.map(([x, y, tx, ty]) => {
+  if (!M) return null;
+  const errors = pairs.map(([x, y, tx, ty]) => {
     const px = x * M[0][0] + y * M[1][0] + M[2][0];
     const py = x * M[0][1] + y * M[1][1] + M[2][1];
     return Math.hypot(px - tx, py - ty) * 100;
   });
+  return { errors, M };
+}
+
+const LAG_HZ = 120;
+const LAG_MAX_S = 2;
+
+// Responsiveness: for each jump of the target, the time from the jump until
+// the displayed gaze (mapped with the run's affine fit) has covered half the
+// distance from the previous target to the new one. Includes the subject's
+// own saccade latency and the Kalman filter, which are the same for every
+// variant; differences between variants are the scheduling lag.
+function transitionLags(run: GazeSample[], targets: Target[], M: number[][]): number[] {
+  const held = makeHeld(run);
+  const lags: number[] = [];
+  for (let k = 1; k < targets.length; k++) {
+    const a = targets[k - 1], b = targets[k];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < 1e-6) continue;
+    let lag = LAG_MAX_S;
+    for (let t = b.start; t < Math.min(b.end, b.start + LAG_MAX_S); t += 1 / LAG_HZ) {
+      const g = held(t);
+      if (!g) continue;
+      const px = g.x * M[0][0] + g.y * M[1][0] + M[2][0] + 0.5;
+      const py = g.x * M[0][1] + g.y * M[1][1] + M[2][1] + 0.5;
+      if (((px - a.x) * dx + (py - a.y) * dy) / d2 >= 0.5) { lag = t - b.start; break; }
+    }
+    lags.push(lag);
+  }
+  return lags;
 }
 
 function solve3(A: number[][], B: number[][]): number[][] | null {
@@ -140,7 +174,10 @@ export function summarize(run: VariantRun, reference?: VariantRun, targets?: Tar
   const mainMs = run.capture.captureMs + run.capture.callbackMs + (run.capture.gateMs ?? 0);
   const stageMean = Object.fromEntries(STAGES.map((s) => [s, mean(run.stageMs[s])])) as Record<Stage, number>;
   const fid = reference && reference !== run ? fidelity(run.samples, reference.samples, targets) : [];
-  const acc = targets?.length ? targetError(run.samples, targets) : [];
+  const fit = targets?.length ? fitTargets(run.samples, targets) : null;
+  const acc = fit?.errors ?? [];
+  const lags = fit && targets ? transitionLags(run.samples, targets, fit.M) : [];
+  const gazeCalls = run.worker.gazeModelCalls ?? 0;
   const seen = PRESSURE_ORDER.filter((p) => run.pressure[p] > 0);
   return {
     id: run.variant.id,
@@ -172,6 +209,10 @@ export function summarize(run: VariantRun, reference?: VariantRun, targets?: Tar
     targetErr: acc.length ? mean(acc) : null,
     targetErrP95: acc.length ? percentile(acc, 0.95) : null,
     motionTriggers: run.proxy.motionTriggers ?? 0,
+    flmReusePct: gazeCalls ? ((run.worker.landmarkReuses ?? 0) / gazeCalls) * 100 : 0,
+    flmGuardPerSec: (run.worker.landmarkGuardTriggers ?? 0) / sec,
+    lagMedian: lags.length ? percentile(lags, 0.5) : null,
+    lagP90: lags.length ? percentile(lags, 0.9) : null,
     wallStart: run.wallStart,
     wallEnd: run.wallEnd,
   };

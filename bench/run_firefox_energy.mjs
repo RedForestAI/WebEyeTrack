@@ -2,7 +2,7 @@
 // profile and the benchmark report next to each other.
 //
 //   npm i puppeteer-core   (once, anywhere on NODE_PATH)
-//   node bench/run_firefox_energy.mjs <benchmark-url> <out-prefix> [quick|full]
+//   node bench/run_firefox_energy.mjs <benchmark-url> <out-prefix> [quick|rates|full]
 //   python3 bench/firefox_energy.py <out-prefix>.profile.json <out-prefix>.report.json
 import puppeteer from 'puppeteer-core';
 import fs from 'fs';
@@ -29,7 +29,7 @@ await page.setViewport({ width: 1400, height: 900 });
 await page.goto(url, { waitUntil: 'networkidle2' });
 await page.evaluate((m) => {
   const labels = [...document.querySelectorAll('label')];
-  labels.find((l) => l.textContent.startsWith(m === 'full' ? 'Full' : 'Quick'))?.querySelector('input').click();
+  labels.find((l) => l.textContent.toLowerCase().startsWith(m))?.querySelector('input').click();
   const live = labels.find((l) => l.textContent.includes('live accuracy'))?.querySelector('input');
   if (live?.checked) live.click();
 }, mode);
