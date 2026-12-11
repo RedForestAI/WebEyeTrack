@@ -35,6 +35,8 @@ The research reported here was supported by the Institute of Education Sciences,
 
 # Reference
 
+The code submitted with our ECCV paper corresponds to commit [`75fbd2f5f784f2eb3a39675a8dcbf1b01c697f1c`](https://github.com/RedForestAI/WebEyeTrack/tree/75fbd2f5f784f2eb3a39675a8dcbf1b01c697f1c).
+
 If you use this work in your research, please cite us using the following:
 
 ```bibtex
