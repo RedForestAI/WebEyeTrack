@@ -18,8 +18,8 @@ const browser = await puppeteer.launch({
   env: {
     ...process.env,
     MOZ_PROFILER_STARTUP: '1',
-    MOZ_PROFILER_STARTUP_FEATURES: 'power,cpu',
-    MOZ_PROFILER_STARTUP_INTERVAL: '10',
+    MOZ_PROFILER_STARTUP_FEATURES: process.env.FEATURES ?? 'power',
+    MOZ_PROFILER_STARTUP_INTERVAL: process.env.INTERVAL_MS ?? '50',
     MOZ_PROFILER_STARTUP_ENTRIES: '134217728',
     MOZ_PROFILER_SHUTDOWN: `${prefix}.profile.json`,
   },
@@ -42,4 +42,13 @@ for (;;) {
 fs.writeFileSync(`${prefix}.report.json`, await page.evaluate(() => localStorage.getItem('webeyetrack-bench-runs')));
 console.log(await page.evaluate(() => document.body.innerText));
 await browser.close(); // clean shutdown writes the profile
+// The profile is written during shutdown; wait until it exists and stops growing.
+let last = -1;
+for (let i = 0; i < 120; i++) {
+  const size = fs.existsSync(`${prefix}.profile.json`) ? fs.statSync(`${prefix}.profile.json`).size : -1;
+  if (size > 0 && size === last) break;
+  last = size;
+  await new Promise((r) => setTimeout(r, 1000));
+}
+if (!fs.existsSync(`${prefix}.profile.json`)) { console.error('no profile written'); process.exit(1); }
 console.log(`wrote ${prefix}.profile.json and ${prefix}.report.json`);

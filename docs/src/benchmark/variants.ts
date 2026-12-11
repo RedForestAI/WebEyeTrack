@@ -86,11 +86,13 @@ export const BASELINE_REPEAT: Variant = {
   description: "Baseline again, to detect thermal drift over the session.",
 };
 
-export type PlanMode = "quick" | "full" | "rates";
+export type PlanMode = "quick" | "full" | "rates" | "ablation";
 
 export function variantPlan(mode: PlanMode): Variant[] {
   if (mode === "quick") return [BASELINE, OPTIMIZED, ADAPTIVE, LANDMARK_RATES[3], BASELINE_REPEAT];
   // Rate-control study only (no single-flag ablations)
+  // Single-flag ablations only (the rest of "full")
+  if (mode === "ablation") return [BASELINE, ...ABLATIONS, OPTIMIZED, BASELINE_REPEAT];
   if (mode === "rates") return [BASELINE, OPTIMIZED, CAPPED, ADAPTIVE, ...LANDMARK_RATES, ADAPTIVE_FLM5, BASELINE_REPEAT];
   return [BASELINE, ...ABLATIONS, OPTIMIZED, CAPPED, ADAPTIVE_NO_MOTION, ADAPTIVE, ...LANDMARK_RATES, ADAPTIVE_FLM5, BASELINE_REPEAT];
 }

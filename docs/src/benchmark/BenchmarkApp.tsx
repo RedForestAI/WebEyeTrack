@@ -22,6 +22,7 @@ const TIMING: Record<Mode, { warmupSec: number; measureSec: number; cooldownSec:
   quick: { warmupSec: 5, measureSec: 20, cooldownSec: 5 },
   full: { warmupSec: 5, measureSec: 30, cooldownSec: 10 },
   rates: { warmupSec: 5, measureSec: 30, cooldownSec: 10 },
+  ablation: { warmupSec: 5, measureSec: 30, cooldownSec: 10 },
 };
 
 function shufflePlan<T extends { id: string }>(plan: T[], seed: number): T[] {
@@ -274,6 +275,8 @@ export default function BenchmarkApp() {
               Quick: baseline, optimized, adaptive, landmarks at 5 Hz, baseline again (~3 min)</label>
             <label className="flex gap-2"><input type="radio" checked={mode === "rates"} onChange={() => setMode("rates")} />
               Rates: inference-rate strategies only (~8 min)</label>
+            <label className="flex gap-2"><input type="radio" checked={mode === "ablation"} onChange={() => setMode("ablation")} />
+              Ablation: each optimization on its own (~8 min)</label>
             <label className="flex gap-2"><input type="radio" checked={mode === "full"} onChange={() => setMode("full")} />
               Full: every optimization on its own too (~14 min)</label>
           </div>
