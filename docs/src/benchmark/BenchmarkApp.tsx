@@ -24,6 +24,18 @@ const TIMING: Record<Mode, { warmupSec: number; measureSec: number; cooldownSec:
   rates: { warmupSec: 5, measureSec: 30, cooldownSec: 10 },
 };
 
+function shufflePlan<T extends { id: string }>(plan: T[], seed: number): T[] {
+  let x = seed >>> 0 || 1;
+  const rand = () => ((x = (Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) + 0x6d2b79f5) >>> 0) / 4294967296);
+  const last = plan[plan.length - 1];
+  const body = plan.slice(0, -1);
+  for (let i = body.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [body[i], body[j]] = [body[j], body[i]];
+  }
+  return [...body, last];
+}
+
 export interface ClipInfo {
   src: string;
   kind: "reference" | "local";
@@ -33,6 +45,7 @@ export interface BenchmarkReport {
   runId: string;
   device: DeviceInfo;
   mode: Mode;
+  seed?: number;           // variant-order shuffle seed (?seed=), if any
   clip: ClipInfo["kind"];
   replay: VariantSummary[];
   live: LiveResult[];
@@ -86,7 +99,10 @@ export default function BenchmarkApp() {
 
   const start = async () => {
     if (!clip || !device) return;
-    const plan = variantPlan(mode);
+    // ?seed=<n> shuffles the variant order (the repeated baseline stays last as
+    // a drift check), so repetitions don't favour whichever variant runs first.
+    const seed = Number(new URLSearchParams(location.search).get("seed"));
+    const plan = seed > 0 ? shufflePlan(variantPlan(mode), seed) : variantPlan(mode);
     // ?measure=<s> shortens every window (for smoke tests only)
     const shortSec = Number(new URLSearchParams(location.search).get("measure"));
     const timing = shortSec > 0
@@ -166,6 +182,7 @@ export default function BenchmarkApp() {
       runId: randomId(),
       device: deviceWithInputs(),
       mode,
+      seed: seed > 0 ? seed : undefined,
       clip: clip.kind,
       replay,
       live: [],

@@ -7,7 +7,7 @@ sums that energy over every measurement window of a benchmark report (each
 variant, and the idle window with the clip playing but no tracker), subtracts
 idle power, and checks how well the browser-only metrics track it.
 
-    python3 bench/firefox_energy.py profile.json webeyetrack-bench-XXXXX.json
+    python3 bench/firefox_energy.py profile.json report.json [energy-out.json]
 
 Capture: start Firefox with
     MOZ_PROFILER_STARTUP=1 MOZ_PROFILER_STARTUP_FEATURES=power,cpu
@@ -62,7 +62,7 @@ def pearson(xs, ys):
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         sys.exit(__doc__)
     samples = power_samples(json.load(open(sys.argv[1])))
     report = json.load(open(sys.argv[2]))
@@ -73,18 +73,20 @@ def main():
     print(f"run {report['runId']} · {report['device'].get('browser')} · idle (clip only) {idle_w:.2f} W")
     print(f"{'variant':<12} {'W':>6} {'net W':>6} {'vs base':>8} {'gaze/s':>7} {'mJ/gaze':>8} {'CPU ms/s':>9}")
 
-    rows, base = [], None
+    rows, base, out = [], None, {"runId": report["runId"], "seed": report.get("seed"), "idleW": idle_w, "variants": {}}
+    for s in report["replay"]:
+        if s["id"] == "baseline" and s.get("wallStart") and not s.get("error"):
+            base = window_watts(samples, s["wallStart"], s["wallEnd"]) - idle_w
     for s in report["replay"]:
         if s.get("error") or not s.get("wallStart"):
             continue
         w = window_watts(samples, s["wallStart"], s["wallEnd"])
         net = w - idle_w
-        if s["id"] == "baseline":
-            base = net
         vs = f"{(net - base) / base * 100:+.0f}%" if base and s["id"] != "baseline" else ""
         fps = s.get("outputFps") or 0
         mj = net / fps * 1000 if fps else float("nan")
         rows.append((s, net))
+        out["variants"][s["id"]] = {"label": s["label"], "W": w, "netW": net, "mJPerGaze": mj}
         print(f"{s['label']:<12} {w:>6.2f} {net:>6.2f} {vs:>8} {fps:>7.1f} {mj:>8.1f} {s['cpuMsPerSec']:>9.0f}")
 
     if len(rows) >= 3:
@@ -95,6 +97,10 @@ def main():
             xs = [r.get(k) for r, _ in rows]
             if all(isinstance(x, (int, float)) for x in xs):
                 print(f"  {k:<16} r = {pearson(xs, nets):+.2f}")
+
+
+    if len(sys.argv) == 4:
+        json.dump(out, open(sys.argv[3], "w"), indent=1)
 
 
 if __name__ == "__main__":
