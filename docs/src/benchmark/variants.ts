@@ -86,9 +86,11 @@ export const BASELINE_REPEAT: Variant = {
   description: "Baseline again, to detect thermal drift over the session.",
 };
 
-export type PlanMode = "quick" | "full" | "rates" | "ablation";
+export type PlanMode = "quick" | "full" | "rates" | "ablation" | "eot";
 
 export function variantPlan(mode: PlanMode): Variant[] {
+  // Eye of the Typer clips (WebGazer is appended by the app)
+  if (mode === "eot") return [BASELINE, OPTIMIZED, ADAPTIVE, LANDMARK_RATES[3], ADAPTIVE_FLM5];
   if (mode === "quick") return [BASELINE, OPTIMIZED, ADAPTIVE, LANDMARK_RATES[3], BASELINE_REPEAT];
   // Rate-control study only (no single-flag ablations)
   // Single-flag ablations only (the rest of "full")

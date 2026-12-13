@@ -22,7 +22,7 @@ while [ "$i" -lt $((first + n)) ]; do
     else
       echo "seed $i $m: run failed"
     fi
-    rm -f "$p.profile.json"
+    [ -f "$p.profile.json" ] && gzip -f "$p.profile.json"   # keep the raw power trace
     echo "seed $i $m done $(date +%H:%M)"
     sleep 30
   done

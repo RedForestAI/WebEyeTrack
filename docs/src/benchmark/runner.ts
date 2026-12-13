@@ -100,6 +100,7 @@ export async function runVariant(variant: Variant, cfg: RunConfig): Promise<Vari
   const proxy = new WebEyeTrackProxy(webcam, {
     efficiency: variant.options,
     clickCalibration: false,
+    calibrationWarmUp: false,  // never calibrates: keep the measured path unchanged
     source: { type: "video", src: cfg.videoSrc, loop: true },
     modelBaseUrl: cfg.modelBaseUrl,
   });

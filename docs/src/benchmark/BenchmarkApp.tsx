@@ -8,10 +8,14 @@ import type { VariantRun } from "./runner";
 import { summarize } from "./metrics";
 import type { VariantSummary, Target } from "./metrics";
 import LiveTest from "./LiveTest";
+import LiveTryout from "./LiveTryout";
 import type { LiveResult } from "./LiveTest";
 import Recorder from "./Recorder";
 import type { RecordedClip } from "./Recorder";
 import Summary from "./Summary";
+import { WEBGAZER, runWebGazer } from "./webgazer";
+import { REFERENCES, runReference } from "./references";
+import type { Click } from "./webgazer";
 
 const BASE = import.meta.env.BASE_URL; // e.g. /WebEyeTrack/
 const REFERENCE_CLIP = `${BASE}bench/reference.mp4`;
@@ -23,7 +27,12 @@ const TIMING: Record<Mode, { warmupSec: number; measureSec: number; cooldownSec:
   full: { warmupSec: 5, measureSec: 30, cooldownSec: 10 },
   rates: { warmupSec: 5, measureSec: 30, cooldownSec: 10 },
   ablation: { warmupSec: 5, measureSec: 30, cooldownSec: 10 },
+  eot: { warmupSec: 3, measureSec: 40, cooldownSec: 10 }, // measureSec: clip length
 };
+
+// Eye of the Typer clip (?eot=P_01): bench/eot/<id>.mp4 plus <id>.json with the
+// calibration clicks and the clip length. These files are local only.
+interface EotMeta { id: string; duration: number; clicks: Click[] }
 
 function shufflePlan<T extends { id: string }>(plan: T[], seed: number): T[] {
   let x = seed >>> 0 || 1;
@@ -47,11 +56,14 @@ export interface BenchmarkReport {
   device: DeviceInfo;
   mode: Mode;
   seed?: number;           // variant-order shuffle seed (?seed=), if any
+  eot?: string;            // Eye of the Typer clip id (?eot=), if any
   clip: ClipInfo["kind"];
   replay: VariantSummary[];
   live: LiveResult[];
   // Window with the clip playing but no tracker, to subtract idle power
   idle?: { wallStart: string; wallEnd: string };
+  // Second idle window after the last variant: a check that idle power did not drift
+  idleEnd?: { wallStart: string; wallEnd: string };
   raw?: VariantRun[];
 }
 
@@ -65,6 +77,7 @@ export default function BenchmarkApp() {
   const [doLive, setDoLive] = useState(true);
   const [clip, setClip] = useState<ClipInfo | null>(null);
   const [recording, setRecording] = useState(false);
+  const [tryout, setTryout] = useState(() => new URLSearchParams(location.search).has("try"));
   const [recorded, setRecorded] = useState<RecordedClip | null>(null);
   const [stage, setStage] = useState<"setup" | "replay" | "live" | "summary">("setup");
   const [progress, setProgress] = useState({ variant: "", index: 0, total: 0, fraction: 0, phase: "" });
@@ -72,9 +85,22 @@ export default function BenchmarkApp() {
   const [liveQueue, setLiveQueue] = useState<typeof BASELINE[]>([]);
   const abortRef = useRef<AbortController | null>(null);
   const [targets, setTargets] = useState<Target[] | null>(null);
+  const [eot, setEot] = useState<EotMeta | null>(null);
 
   useEffect(() => {
     collectDeviceInfo().then(setDevice);
+    const eotId = new URLSearchParams(location.search).get("eot");
+    if (eotId) {
+      fetch(`${BASE}bench/eot/${eotId}.json`)
+        .then((r) => r.json())
+        .then((m: EotMeta) => {
+          setEot({ ...m, id: eotId });
+          setClip({ src: `${BASE}bench/eot/${eotId}.mp4`, kind: "local" });
+          setMode("eot");
+        })
+        .catch(() => undefined);
+      return;
+    }
     // ?clip=<url> overrides the clip (e.g. to test with another recording)
     const override = new URLSearchParams(location.search).get("clip");
     if (override) {
@@ -103,12 +129,20 @@ export default function BenchmarkApp() {
     // ?seed=<n> shuffles the variant order (the repeated baseline stays last as
     // a drift check), so repetitions don't favour whichever variant runs first.
     const seed = Number(new URLSearchParams(location.search).get("seed"));
-    const plan = seed > 0 ? shufflePlan(variantPlan(mode), seed) : variantPlan(mode);
+    let plan = seed > 0 ? shufflePlan(variantPlan(mode), seed) : variantPlan(mode);
+    // WebGazer runs last so that its main-thread TF.js cannot affect the others.
+    if (mode === "eot") plan = [...plan, WEBGAZER];
+    // ?plan=refs: only the reference workloads (background-blur model, video playback)
+    if (mode === "eot" && new URLSearchParams(location.search).get("plan") === "refs") {
+      plan = seed > 0 && seed % 2 === 0 ? [...REFERENCES].reverse() : [...REFERENCES];
+    }
     // ?measure=<s> shortens every window (for smoke tests only)
     const shortSec = Number(new URLSearchParams(location.search).get("measure"));
     const timing = shortSec > 0
       ? { warmupSec: 2, measureSec: shortSec, cooldownSec: 1 }
-      : TIMING[mode];
+      : mode === "eot" && eot
+        ? { ...TIMING.eot, measureSec: Math.ceil(eot.duration) }
+        : TIMING[mode];
     const runs: VariantRun[] = [];
     const abort = new AbortController();
     abortRef.current = abort;
@@ -133,35 +167,43 @@ export default function BenchmarkApp() {
     }
 
     // Idle window: same clip playing, no tracker (reference for power logs)
-    let idle: BenchmarkReport["idle"];
-    try {
-      setProgress({ variant: "Idle (clip only)", index: 0, total: plan.length, fraction: 0, phase: "measuring" });
-      const video = document.getElementById("replay-video") as HTMLVideoElement;
-      video.src = clip.src;
-      video.loop = true;
-      await video.play();
-      await new Promise((r) => setTimeout(r, timing.cooldownSec * 1000));
-      const wallStart = new Date().toISOString();
-      await new Promise((r) => setTimeout(r, Math.min(20, timing.measureSec) * 1000));
-      idle = { wallStart, wallEnd: new Date().toISOString() };
-      video.pause();
-    } catch {
-      idle = undefined;
-    }
+    const measureIdle = async (label: string): Promise<BenchmarkReport["idle"]> => {
+      try {
+        setProgress({ variant: label, index: 0, total: plan.length, fraction: 0, phase: "measuring" });
+        const video = document.getElementById("replay-video") as HTMLVideoElement;
+        video.src = clip.src;
+        video.loop = true;
+        await video.play();
+        await new Promise((r) => setTimeout(r, timing.cooldownSec * 1000));
+        const wallStart = new Date().toISOString();
+        await new Promise((r) => setTimeout(r, Math.min(20, timing.measureSec) * 1000));
+        const w = { wallStart, wallEnd: new Date().toISOString() };
+        video.pause();
+        return w;
+      } catch {
+        return undefined;
+      }
+    };
+    const idle = await measureIdle("Idle (clip only)");
 
     for (let i = 0; i < plan.length; i++) {
       const v = plan[i];
       setProgress({ variant: v.label, index: i + 1, total: plan.length, fraction: 0, phase: "starting" });
       try {
-        const run = await runVariant(v, {
+        const cfg = {
           videoElementId: "replay-video",
           videoSrc: clip.src,
           modelBaseUrl: BASE,
           warmupSec: timing.warmupSec,
           measureSec: timing.measureSec,
           signal: abort.signal,
-          onProgress: (fraction, phase) => setProgress((p) => ({ ...p, fraction, phase })),
-        });
+          onProgress: (fraction: number, phase: string) => setProgress((p) => ({ ...p, fraction, phase })),
+        };
+        const run = v.id === WEBGAZER.id
+          ? await runWebGazer({ ...cfg, clicks: eot?.clicks })
+          : REFERENCES.some((r) => r.id === v.id)
+            ? await runReference(v, cfg)
+            : await runVariant(v, cfg);
         runs.push(run);
       } catch (e) {
         if ((e as DOMException).name === "AbortError") break;
@@ -171,6 +213,12 @@ export default function BenchmarkApp() {
         setProgress((p) => ({ ...p, phase: "cooling down", fraction: 1 }));
         await new Promise((r) => setTimeout(r, timing.cooldownSec * 1000));
       }
+    }
+
+    let idleEnd: BenchmarkReport["idleEnd"];
+    if (!abort.signal.aborted) {
+      await new Promise((r) => setTimeout(r, timing.cooldownSec * 1000));
+      idleEnd = await measureIdle("Idle again (clip only)");
     }
 
     const reference = runs.find((r) => r.variant.id === "baseline" && !r.error);
@@ -184,10 +232,12 @@ export default function BenchmarkApp() {
       device: deviceWithInputs(),
       mode,
       seed: seed > 0 ? seed : undefined,
+      eot: eot?.id,
       clip: clip.kind,
       replay,
       live: [],
       idle,
+      idleEnd,
       raw: runs,
     };
     setReport(rep);
@@ -221,6 +271,7 @@ export default function BenchmarkApp() {
     setClip({ src: c.url, kind: "local" });
   }, []);
 
+  if (tryout) return <LiveTryout modelBaseUrl={BASE} onExit={() => setTryout(false)} />;
   if (recording) return <Recorder onDone={onRecorded} onCancel={() => setRecording(false)} />;
 
   if (stage === "live" && liveQueue.length) {
@@ -246,6 +297,9 @@ export default function BenchmarkApp() {
         Runs the same face recording through each version of the eye tracker and measures how much work each one does.
         Keep the page visible and the device idle while it runs.
       </p>
+      <button className="mt-3 rounded border px-3 py-1 text-sm" onClick={() => setTryout(true)}>
+        Try the methods live with your webcam
+      </button>
 
       {stage === "replay" ? (
         <div className="mt-6 space-y-3">
@@ -277,6 +331,10 @@ export default function BenchmarkApp() {
               Rates: inference-rate strategies only (~8 min)</label>
             <label className="flex gap-2"><input type="radio" checked={mode === "ablation"} onChange={() => setMode("ablation")} />
               Ablation: each optimization on its own (~8 min)</label>
+            {eot && (
+              <label className="flex gap-2"><input type="radio" checked={mode === "eot"} onChange={() => setMode("eot")} />
+                EoT: Eye of the Typer clip {eot.id}, five WebEyeTrack versions and WebGazer (~6 min)</label>
+            )}
             <label className="flex gap-2"><input type="radio" checked={mode === "full"} onChange={() => setMode("full")} />
               Full: every optimization on its own too (~14 min)</label>
           </div>
@@ -335,10 +393,15 @@ const STORE_KEY = "webeyetrack-bench-runs";
 
 function saveLocal(rep: BenchmarkReport) {
   try {
-    const { raw: _raw, ...slim } = rep;
+    const { raw, ...slim } = rep;
+    // ?samples=1 keeps each variant's gaze samples (for plotting traces)
+    const keepSamples = new URLSearchParams(location.search).get("samples") === "1";
+    const stored = keepSamples && raw
+      ? { ...slim, samples: Object.fromEntries(raw.map((r) => [r.variant.id, r.samples])) }
+      : slim;
     const all: BenchmarkReport[] = JSON.parse(localStorage.getItem(STORE_KEY) ?? "[]");
     const rest = all.filter((r) => r.runId !== rep.runId);
-    localStorage.setItem(STORE_KEY, JSON.stringify([slim, ...rest].slice(0, 20)));
+    localStorage.setItem(STORE_KEY, JSON.stringify([stored, ...rest].slice(0, keepSamples ? 1 : 20)));
   } catch {
     /* storage full or unavailable */
   }

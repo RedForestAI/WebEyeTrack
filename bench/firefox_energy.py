@@ -69,11 +69,17 @@ def main():
     if isinstance(report, list):  # localStorage dump: newest run first
         report = report[0]
 
-    idle_w = window_watts(samples, report["idle"]["wallStart"], report["idle"]["wallEnd"]) if report.get("idle") else 0.0
-    print(f"run {report['runId']} · {report['device'].get('browser')} · idle (clip only) {idle_w:.2f} W")
+    # Idle power: mean of the idle windows before the first and after the last variant
+    idles = [window_watts(samples, report[k]["wallStart"], report[k]["wallEnd"])
+             for k in ("idle", "idleEnd") if report.get(k)]
+    idle_w = sum(idles) / len(idles) if idles else 0.0
+    print(f"run {report['runId']} · {report['device'].get('browser')} · idle (clip only) {idle_w:.2f} W"
+          f" (windows: {', '.join(f'{w:.3f}' for w in idles)} W)")
+    if len(idles) == 2 and abs(idles[0] - idles[1]) > 0.05:
+        print(f"WARNING: idle windows differ by {abs(idles[0] - idles[1]):.3f} W")
     print(f"{'variant':<12} {'W':>6} {'net W':>6} {'vs base':>8} {'gaze/s':>7} {'mJ/gaze':>8} {'CPU ms/s':>9}")
 
-    rows, base, out = [], None, {"runId": report["runId"], "seed": report.get("seed"), "idleW": idle_w, "variants": {}}
+    rows, base, out = [], None, {"runId": report["runId"], "seed": report.get("seed"), "idleW": idle_w, "idleWindowsW": idles, "variants": {}}
     for s in report["replay"]:
         if s["id"] == "baseline" and s.get("wallStart") and not s.get("error"):
             base = window_watts(samples, s["wallStart"], s["wallEnd"]) - idle_w

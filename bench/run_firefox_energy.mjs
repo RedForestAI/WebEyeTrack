@@ -33,10 +33,19 @@ await page.evaluate((m) => {
   const live = labels.find((l) => l.textContent.includes('live accuracy'))?.querySelector('input');
   if (live?.checked) live.click();
 }, mode);
-await new Promise((r) => setTimeout(r, 500));
+// Firefox runs startup work in its parent process for about a minute after
+// launch (a ~2.5 J burst ~30 s in); wait it out so it cannot land in a window.
+await new Promise((r) => setTimeout(r, Number(process.env.SETTLE_SEC ?? 90) * 1000));
 await page.evaluate(() => [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Start benchmark')).click());
+// Give up after MAX_WAIT_MIN minutes (default 30): a stalled page must not block a queue.
+const deadline = Date.now() + Number(process.env.MAX_WAIT_MIN ?? 30) * 60000;
 for (;;) {
   if (await page.evaluate(() => document.body.innerText.includes('Copy JSON'))) break;
+  if (Date.now() > deadline) {
+    console.error('timed out; page shows: ' + (await page.evaluate(() => document.body.innerText.slice(0, 300))));
+    await browser.close();
+    process.exit(2);
+  }
   await new Promise((r) => setTimeout(r, 3000));
 }
 fs.writeFileSync(`${prefix}.report.json`, await page.evaluate(() => localStorage.getItem('webeyetrack-bench-runs')));

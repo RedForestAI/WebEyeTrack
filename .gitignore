@@ -175,3 +175,6 @@ docs/public/bench/_*
 
 # Paper drafts (kept out of the public repo)
 paper/
+
+# Eye of the Typer clips for local benchmark runs (not ours to redistribute)
+docs/public/bench/eot/
