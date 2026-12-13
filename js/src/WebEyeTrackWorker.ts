@@ -9,6 +9,25 @@ const ctx: Worker = self as any;
 let status: 'idle' | 'inference' | 'calib' = 'idle';
 let lastTimestamp: number | null = null;
 let slimResults = false;
+let calibrating = false;
+let pendingClick: { x: number, y: number } | null = null;
+
+async function runCalibration() {
+  calibrating = true;
+  while (pendingClick) {
+    const c = pendingClick;
+    pendingClick = null;
+    const t0 = performance.now();
+    try {
+      await tracker.handleClick(c.x, c.y);
+    } catch (err) {
+      // Never leave the worker stuck: a failed update is skipped
+      console.error('[WebEyeTrackWorker] calibration update failed', err);
+    }
+    console.debug(`[WebEyeTrackWorker] calibration update took ${(performance.now() - t0).toFixed(0)} ms`);
+  }
+  calibrating = false;
+}
 
 // Worker-side counters for benchmarking
 const stats = {
@@ -36,7 +55,7 @@ self.onmessage = async (e) => {
     case 'init':
       tracker = new WebEyeTrack(undefined, undefined, payload?.options);
       slimResults = tracker.options.slimResults;
-      await tracker.initialize(payload?.baseUrl);
+      await tracker.initialize(payload?.baseUrl, payload?.calibrationWarmUp ?? true);
       self.postMessage({ type: 'ready' });
       status = 'idle';
       break;
@@ -70,14 +89,11 @@ self.onmessage = async (e) => {
       break;
 
     case 'click':
-      // Handle click event for re-calibration
-      status = 'calib';
-      self.postMessage({ type: 'statusUpdate', status: status});
-
-      await tracker.handleClick(payload.x, payload.y);
-
-      status = 'idle';
-      self.postMessage({ type: 'statusUpdate', status: status});
+      // Calibration runs alongside inference: frames keep flowing, so the
+      // gaze point never freezes. Clicks that arrive while an update is still
+      // running are coalesced into the next one (the latest click wins).
+      pendingClick = payload;
+      if (!calibrating) runCalibration();
       break;
 
     case 'stats': {

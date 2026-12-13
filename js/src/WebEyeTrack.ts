@@ -4,6 +4,7 @@ import { Matrix } from 'ml-matrix';
 
 import { Point, GazeResult } from "./types";
 import BlazeGaze from "./BlazeGaze";
+import { CpuGazeMlp } from "./cpuGazeMlp";
 import FaceLandmarkerClient from "./FaceLandmarkerClient";
 import { 
   computeFaceOrigin3D, 
@@ -19,7 +20,6 @@ import {
   FrameRegion,
   computeEAR,
   computeAffineMatrixML,
-  applyAffineMatrix
 } from "./utils/mathUtils";
 import { KalmanFilter2D } from "./utils/filter";
 import { EfficiencyOptions, resolveOptions } from "./config";
@@ -28,9 +28,16 @@ import { EfficiencyOptions, resolveOptions } from "./config";
 // https://mediapipe-studio.webapps.google.com/demo/face_landmarker
 
 interface SupportX {
-  eyePatches: tf.Tensor;
-  headVectors: tf.Tensor;
-  faceOrigins3D: tf.Tensor;
+  // Encoder features of the eye patches. The CNN encoder is frozen during
+  // calibration, so its features are computed once per support point and
+  // fine-tuning only runs the small gaze MLP (identical result, ~1000x less
+  // work). Kept on the CPU: the padded batch is then built without any GPU op
+  // whose shape depends on the number of points (each new shape compiles shaders).
+  features: Float32Array;  // [rows * dim]
+  rows: number;
+  dim: number;
+  headVectors: number[][];
+  faceOrigins3D: number[][];
 }
 
 // Mean-of-samples grey thumbnail (outW x outH) of a rectangle of an image.
@@ -61,26 +68,6 @@ function meanAbsDiff(a: Float32Array, b: Float32Array): number {
   return s / a.length;
 }
 
-function generateSupport(
-  eyePatches: ImageData[],
-  headVectors: number[][],
-  faceOrigins3D: number[][],
-  normPogs: number[][]
-): { supportX: SupportX, supportY: tf.Tensor } {
-
-  // Implementation for generating support samples
-  const supportX: SupportX = {
-    eyePatches: tf.stack(eyePatches.map(patch => tf.browser.fromPixels(patch)), 0).toFloat().div(tf.scalar(255.0)), // Convert ImageData to tensor
-    headVectors: tf.tensor(headVectors, [headVectors.length, 3], 'float32'),
-    faceOrigins3D: tf.tensor(faceOrigins3D, [faceOrigins3D.length, 3], 'float32')
-  };
-
-  // Convert normPogs to tensor
-  const supportY = tf.tensor(normPogs, [normPogs.length, 2], 'float32');
-
-  return { supportX, supportY };
-}
-
 export default class WebEyeTrack {
   
   // Instance variables
@@ -92,7 +79,10 @@ export default class WebEyeTrack {
   private perspectiveMatrix: Matrix = new Matrix(4, 4);
   private intrinsicsMatrixSet: boolean = false;
   private intrinsicsMatrix: Matrix = new Matrix(3, 3);
-  private affineMatrix: tf.Tensor | null = null;
+  // Affine calibration correction [[a, b, c], [d, e, f]], applied to the
+  // gaze output on the CPU after readback (no GPU ops, no shader compiles)
+  private affine: number[][] | null = null;
+  private cpuMlp: CpuGazeMlp | null = null;
   private kalmanFilter: KalmanFilter2D;
   private roiCanvas: OffscreenCanvas | null = null;
   private roiCtx: OffscreenCanvasRenderingContext2D | null = null;
@@ -108,19 +98,20 @@ export default class WebEyeTrack {
   public latestGazeResult: GazeResult | null = null;
   public calibData: {
     supportX: SupportX[],
-    supportY: tf.Tensor[],
+    supportY: number[][][],
     timestamps: number[],
     ptType: ('calib' | 'click')[]
   } = {
     supportX: [],
     supportY: [],
     timestamps: [],
-    ptType: ['calib']
+    ptType: []
   };
 
   // Configuration
   public maxPoints: number = 5;
   public clickTTL: number = 60; // Time-to-live for click points in seconds
+  public clickDebounceMs: number = 300;
   public readonly options: EfficiencyOptions;
 
   // Hardware-independent work counters (for benchmarking)
@@ -150,48 +141,36 @@ export default class WebEyeTrack {
     this.clickTTL = clickTTL;
   }
 
-  async initialize(baseUrl?: string): Promise<void> {
+  async initialize(baseUrl?: string, calibrationWarmUp: boolean = true): Promise<void> {
     await this.faceLandmarkerClient.initialize({
       runningMode: this.options.mediapipeRunningMode,
       outputFaceBlendshapes: this.options.mediapipeBlendshapes,
     });
     await this.blazeGaze.loadModel(baseUrl);
+    if (calibrationWarmUp) await this.warmUpCalibration();
     this.loaded = true;
   }
 
   pruneCalibData() {
-    
-    // Prune the calibration data to keep only the last maxPoints points
-    tf.tidy(() => {
-      if (this.calibData.supportX.length > this.maxPoints) {
-        this.calibData.supportX = this.calibData.supportX.slice(-this.maxPoints);
-        this.calibData.supportY = this.calibData.supportY.slice(-this.maxPoints);
-        this.calibData.timestamps = this.calibData.timestamps.slice(-this.maxPoints);
-        this.calibData.ptType = this.calibData.ptType.slice(-this.maxPoints);
-      }
-
-      // Apply time-to-live pruning for 'click' points
-      const currentTime = Date.now();
-      const ttl = this.clickTTL * 1000; // Convert seconds to milliseconds
-
-      // Filter all together
-      const filteredIndices = this.calibData.timestamps.map((timestamp, index) => {
-        return (currentTime - timestamp <= ttl || this.calibData.ptType[index] !== 'click') ? index : -1;
-      }).filter(index => index !== -1);
-      this.calibData.supportX = filteredIndices.map(index => this.calibData.supportX[index]);
-      this.calibData.supportY = filteredIndices.map(index => this.calibData.supportY[index]);
-      this.calibData.timestamps = filteredIndices.map(index => this.calibData.timestamps[index]);
-      this.calibData.ptType = filteredIndices.map(index => this.calibData.ptType[index]);
-    })
+    // Keep the last maxPoints points, and drop 'click' points older than the TTL.
+    const n = this.calibData.timestamps.length;
+    const now = Date.now();
+    const ttl = this.clickTTL * 1000;
+    const keep = this.calibData.timestamps.map((t, i) =>
+      i >= n - this.maxPoints && (now - t <= ttl || this.calibData.ptType[i] !== 'click'));
+    this.calibData.supportX = this.calibData.supportX.filter((_, i) => keep[i]);
+    this.calibData.supportY = this.calibData.supportY.filter((_, i) => keep[i]);
+    this.calibData.timestamps = this.calibData.timestamps.filter((_, i) => keep[i]);
+    this.calibData.ptType = this.calibData.ptType.filter((_, i) => keep[i]);
   }
 
   async handleClick(x: number, y: number): Promise<void> {
     console.log(`🖱️ Global click at: (${x}, ${y}), ${this.loaded}`);
 
-    // Debounce clicks based on the latest click timestamp
-    if (this.latestMouseClick && (Date.now() - this.latestMouseClick.timestamp < 1000)) {
+    // Debounce clicks (calibration updates are cheap, so a click stream works).
+    // Ignored clicks do not restart the debounce window.
+    if (this.latestMouseClick && (Date.now() - this.latestMouseClick.timestamp < this.clickDebounceMs)) {
       console.log("🖱️ Click ignored due to debounce");
-      this.latestMouseClick = { x, y, timestamp: Date.now() };
       return;
     }
 
@@ -200,7 +179,6 @@ export default class WebEyeTrack {
         Math.abs(x - this.latestMouseClick.x) < 0.05 &&
         Math.abs(y - this.latestMouseClick.y) < 0.05) {
       console.log("🖱️ Click ignored due to proximity to last click");
-      this.latestMouseClick = { x, y, timestamp: Date.now() };
       return;
     }
 
@@ -321,88 +299,66 @@ export default class WebEyeTrack {
     innerLR: number = 1e-5,
     ptType: 'calib' | 'click' = 'calib'
   ): Promise<void> {
+    // Calibration runs on a CPU copy of the gaze MLP (see cpuGazeMlp.ts); the
+    // GPU only encodes the new eye patch(es), with the same ops as a frame.
+    if (!this.cpuMlp) this.cpuMlp = await CpuGazeMlp.fromVariables(this.blazeGaze.mlpVariables());
 
-    // Prune old calibration data
-    this.pruneCalibData();
-
-    // Prepare the inputs
-    const opt = tf.train.adam(innerLR, 0.85, 0.9, 1e-8);
-    let { supportX, supportY } = generateSupport(
-      eyePatches,
-      headVectors,
-      faceOrigins3D,
-      normPogs
-    );
-
-    // Append the new support data to the calibration data
-    this.calibData.supportX.push(supportX);
-    this.calibData.supportY.push(supportY);
+    // New support point(s): frozen-encoder features, read back asynchronously
+    const features: Float32Array[] = [];
+    for (const patch of eyePatches) features.push(await this.encodePatch(patch));
+    const dim = features[0].length;
+    const flat = new Float32Array(features.length * dim);
+    features.forEach((f, i) => flat.set(f, i * dim));
+    this.pruneCalibData();  // before appending, as before: up to maxPoints + 1 points
+    this.calibData.supportX.push({ features: flat, rows: features.length, dim, headVectors, faceOrigins3D });
+    this.calibData.supportY.push(normPogs);
     this.calibData.timestamps.push(Date.now());
     this.calibData.ptType.push(ptType);
 
-    // Now extend the supportX and supportY tensors with prior calib data
-    let tfEyePatches: tf.Tensor;
-    let tfHeadVectors: tf.Tensor;
-    let tfFaceOrigins3D: tf.Tensor;
-    let tfSupportY: tf.Tensor;
-    if (this.calibData.supportX.length > 1) {
-      tfEyePatches = tf.concat(this.calibData.supportX.map(s => s.eyePatches), 0);
-      tfHeadVectors = tf.concat(this.calibData.supportX.map(s => s.headVectors), 0);
-      tfFaceOrigins3D = tf.concat(this.calibData.supportX.map(s => s.faceOrigins3D), 0);
-      tfSupportY = tf.concat(this.calibData.supportY, 0);
-    } else {
-      // If there is no prior calibration data, we use the current supportX and supportY
-      tfEyePatches = supportX.eyePatches;
-      tfHeadVectors = supportX.headVectors;
-      tfFaceOrigins3D = supportX.faceOrigins3D;
-      tfSupportY = supportY;
+    // MLP inputs: concat[features, head vector, face origin], as in the model
+    const xs: Float32Array[] = [];
+    for (const p of this.calibData.supportX) {
+      for (let j = 0; j < p.rows; j++) {
+        const x = new Float32Array(p.dim + 6);
+        x.set(p.features.subarray(j * p.dim, (j + 1) * p.dim), 0);
+        x.set(p.headVectors[j], p.dim);
+        x.set(p.faceOrigins3D[j], p.dim + 3);
+        xs.push(x);
+      }
+    }
+    const ys = this.calibData.supportY.flat();
+
+    // Affine correction from the current predictions to the click positions
+    if (xs.length > 3) {
+      this.affine = computeAffineMatrixML(this.cpuMlp.predict(xs), ys);
     }
 
-    // Perform a single forward pass to compute an affine transformation.
-    // Uses the async .array() (not .arraySync()) so reading the tensors back
-    // from the GPU doesn't force a synchronous stall — .arraySync() blocks
-    // until the GPU finishes and flushes its command queue, which can jank
-    // rendering elsewhere on the page even though this runs in a worker.
-    if (tfEyePatches.shape[0] > 3) {
-      const supportPreds = tf.tidy(() => {
-        return this.blazeGaze.predict(
-          tfEyePatches,
-          tfHeadVectors,
-          tfFaceOrigins3D
-        );
-      })
-      const [supportPredsNumber, supportYNumber] = await Promise.all([
-        supportPreds.array() as Promise<number[][]>,
-        tfSupportY.array() as Promise<number[][]>
-      ]);
-      tf.dispose(supportPreds);
-      const affineMatrixML = computeAffineMatrixML(
-        supportPredsNumber,
-        supportYNumber
-      )
-      if (this.affineMatrix) {
-        tf.dispose(this.affineMatrix);
-      }
-      this.affineMatrix = tf.tensor2d(affineMatrixML, [2, 3], 'float32');
-    }
+    // Fine-tune the gaze MLP (the encoder is frozen), then upload the weights
+    const loss = this.cpuMlp.fit(xs, ys, this.affine, stepsInner, innerLR);
+    this.cpuMlp.writeTo(this.blazeGaze.mlpVariables());
+    console.log(`Loss = ${loss.toFixed(4)}`);
+  }
 
-    tf.tidy(() => {
-      for (let i = 0; i < stepsInner; i++) {
-        const { grads, value: loss } = tf.variableGrads(() => {
-          const preds = this.blazeGaze.predict(tfEyePatches, tfHeadVectors, tfFaceOrigins3D);
-          const predsTransformed = this.affineMatrix ? applyAffineMatrix(this.affineMatrix, preds) : preds;
-          const loss = tf.losses.meanSquaredError(tfSupportY, predsTransformed);
-          return loss.asScalar();
-        });
+  // Does once, while loading, what the first calibration click would do for
+  // the first time on the GPU: upload MLP weights (unchanged values) and run
+  // the model and the encoder, so their shaders are compiled before tracking.
+  private async warmUpCalibration(): Promise<void> {
+    const vars = this.blazeGaze.mlpVariables();
+    this.cpuMlp = await CpuGazeMlp.fromVariables(vars);
+    this.cpuMlp.writeTo(vars);
+    await this.blazeGaze.warmUp();
+  }
 
-        // Apply grads manually
-        // @ts-ignore
-        opt.applyGradients(grads);
-
-        // Optionally log
-        loss.data().then(val => console.log(`Loss = ${val[0].toFixed(4)}`));
-      }
+  // Frozen-encoder features of one eye patch. Uses the same preprocessing ops
+  // and shapes as a frame, so no new GPU shaders are compiled.
+  private async encodePatch(patch: ImageData): Promise<Float32Array> {
+    const feats = tf.tidy(() => {
+      const input = tf.browser.fromPixels(patch).toFloat().expandDims(0);
+      return this.blazeGaze.encode(input.div(tf.scalar(255.0)));
     });
+    const data = (await feats.data()) as Float32Array;
+    feats.dispose();
+    return data;
   }
 
   // Reads back only the part of an ImageBitmap frame the eye-patch warp needs.
@@ -571,11 +527,6 @@ export default class WebEyeTrack {
       tf.dispose([inputTensor, normalizedInputTensor, headVectorTensor, faceOriginTensor]);
       const tic4 = performance.now();
 
-      // If affine transformation is available, apply it
-      if (this.affineMatrix) {
-        outputTensor = applyAffineMatrix(this.affineMatrix, outputTensor);
-      }
-
       // Extract the 2D gaze point data from the output tensor
       if (!outputTensor || outputTensor.shape.length === 0) {
         throw new Error("BlazeGaze model did not return valid output");
@@ -591,6 +542,10 @@ export default class WebEyeTrack {
       normPog = predNormPog.arraySync() as number[][];
     }
     tf.dispose(predNormPog);
+    if (this.affine) {
+      const [x, y] = normPog[0], A = this.affine;
+      normPog = [[A[0][0] * x + A[0][1] * y + A[0][2], A[1][0] * x + A[1][1] * y + A[1][2]]];
+    }
     const ticReadback = performance.now();
 
     // Apply Kalman filter to smooth the gaze point

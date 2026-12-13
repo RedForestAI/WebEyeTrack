@@ -16,6 +16,10 @@ export interface WebEyeTrackProxyOptions {
   // URL of the folder that contains web/model.json. Defaults to the page's
   // own folder.
   modelBaseUrl?: string;
+  // Prepare calibration while loading (default true), so the first
+  // calibration click does not stall tracking. Benchmarks that never
+  // calibrate can turn it off to keep the measured inference path unchanged.
+  calibrationWarmUp?: boolean;
 }
 
 export interface ProxyStats {
@@ -162,7 +166,7 @@ export default class WebEyeTrackProxy {
     const baseUrl = proxyOptions.modelBaseUrl
       ? new URL(proxyOptions.modelBaseUrl, document.baseURI).toString()
       : new URL('.', document.baseURI).toString();
-    this.worker.postMessage({ type: 'init', payload: { baseUrl, options: this.options } });
+    this.worker.postMessage({ type: 'init', payload: { baseUrl, options: this.options, calibrationWarmUp: proxyOptions.calibrationWarmUp ?? true } });
 
     // Add mouse handler for re-calibration
     if (proxyOptions.clickCalibration ?? true) {
