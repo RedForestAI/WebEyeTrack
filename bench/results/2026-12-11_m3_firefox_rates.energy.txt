@@ -1,0 +1,22 @@
+run 0XZN9 · Firefox 161.0 · idle (clip only) 0.21 W
+variant           W  net W  vs base  gaze/s  mJ/gaze  CPU ms/s
+Baseline       1.88   1.67             23.0     72.4       841
+Optimized      1.28   1.07     -36%    24.4     44.0       645
+Opt+Cap10      0.34   0.13     -92%     8.3     16.1       321
+Opt+Adapt      0.68   0.47     -72%    12.5     37.6       392
+Opt+FLM3       0.57   0.36     -78%    24.8     14.6       452
+Opt+FLM5       0.70   0.49     -71%    24.3     20.1       457
+Opt+FLM10      0.68   0.47     -72%    24.6     19.2       477
+Opt+FLM5G      0.58   0.37     -78%    24.7     15.0       440
+Opt+Adapt+FLM5G   0.34   0.13     -92%    12.9      9.9       316
+Baseline#2     1.63   1.42     -15%    22.5     63.2       811
+
+How well each browser-only metric tracks net energy across variants (Pearson r):
+  cpuMsPerSec      r = +0.99
+  workerBusyPct    r = +0.98
+  mainMsPerSec     r = +0.79
+  outputFps        r = +0.45
+  flmPerSec        r = +0.89
+  gazePerSec       r = +0.44
+  readbackMBps     r = +0.88
+  warpMpixPerSec   r = +0.90

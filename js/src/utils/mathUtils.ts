@@ -171,15 +171,15 @@ export function cropImageData(
   return output;
 }
 
-export function obtainEyePatch(
-    frame: ImageData,
+/**
+ * Computes the padded face quad (in frame pixels) and the homography that maps
+ * it onto a faceCropSize x faceCropSize square. Shared by both eye-patch paths.
+ */
+export function eyePatchHomography(
     faceLandmarks: Point[],
     facePaddingCoefs: [number, number] = [0.4, 0.2],
     faceCropSize: number = 512,
-    dstImgSize: [number, number] = [512, 128]
-): ImageData {
-
-    // Step 3: Prepare src and dst
+): { srcPts: Point[], H: number[][] } {
     const center = faceLandmarks[4];
     const leftTop = faceLandmarks[103];
     const leftBottom = faceLandmarks[150];
@@ -205,8 +205,19 @@ export function obtainEyePatch(
         [faceCropSize, 0],
     ];
 
-    // Compute homography matrix
-    const H = computeHomography(srcPts, dstPts);
+    return { srcPts, H: computeHomography(srcPts, dstPts) };
+}
+
+export function obtainEyePatch(
+    frame: ImageData,
+    faceLandmarks: Point[],
+    facePaddingCoefs: [number, number] = [0.4, 0.2],
+    faceCropSize: number = 512,
+    dstImgSize: [number, number] = [512, 128]
+): ImageData {
+
+    // Steps 3-4: Prepare src and dst, compute homography matrix
+    const { H } = eyePatchHomography(faceLandmarks, facePaddingCoefs, faceCropSize);
 
     // Step 5: Warp the image
     const warped = warpImageData(frame, H, faceCropSize, faceCropSize);
@@ -249,6 +260,122 @@ export function obtainEyePatch(
     );
 
     return resizedEyePatch;
+}
+
+/** A sub-rectangle of a larger frame that was read back on its own. */
+export interface FrameRegion {
+    x: number;
+    y: number;
+    fullWidth: number;
+    fullHeight: number;
+}
+
+/**
+ * The integer frame rectangle that contains every pixel the eye-patch warp can
+ * sample, clipped to the frame. Reading back only this region is enough.
+ */
+export function eyePatchSourceRect(
+    faceLandmarks: Point[],
+    frameWidth: number,
+    frameHeight: number,
+    facePaddingCoefs: [number, number] = [0.4, 0.2],
+): { x: number, y: number, width: number, height: number } {
+    const { srcPts } = eyePatchHomography(faceLandmarks, facePaddingCoefs);
+    const xs = srcPts.map(p => p[0]);
+    const ys = srcPts.map(p => p[1]);
+    const margin = 2;
+    const x0 = Math.max(0, Math.floor(Math.min(...xs)) - margin);
+    const y0 = Math.max(0, Math.floor(Math.min(...ys)) - margin);
+    const x1 = Math.min(frameWidth, Math.ceil(Math.max(...xs)) + margin + 1);
+    const y1 = Math.min(frameHeight, Math.ceil(Math.max(...ys)) + margin + 1);
+    return { x: x0, y: y0, width: Math.max(1, x1 - x0), height: Math.max(1, y1 - y0) };
+}
+
+/**
+ * Same output as obtainEyePatch (bit for bit), without materializing the
+ * intermediate 512x512 face warp or the eye-strip crop. Each output pixel goes
+ * through the same two nearest-neighbour lookups the two-pass version does,
+ * but only the ~512x128 output pixels are computed instead of
+ * 512x512 + crop + 512x128.
+ */
+export function obtainEyePatchDirect(
+    frame: ImageData,
+    faceLandmarks: Point[],
+    facePaddingCoefs: [number, number] = [0.4, 0.2],
+    faceCropSize: number = 512,
+    dstImgSize: [number, number] = [512, 128],
+    region?: FrameRegion,
+): ImageData {
+    const { H } = eyePatchHomography(faceLandmarks, facePaddingCoefs, faceCropSize);
+
+    // Eye-strip rows in the (virtual) warped face image
+    const top = applyHomography(H, faceLandmarks[151]);
+    const bottom = applyHomography(H, faceLandmarks[195]);
+    const cropY = Math.round(top[1]);
+    const cropW = faceCropSize;
+    const cropH = Math.round(bottom[1] - top[1]);
+    if (!(cropH > 0)) {
+        // Degenerate strip: defer to the reference implementation.
+        const shifted = region
+            ? faceLandmarks.map(([x, y]) => [x - region.x, y - region.y])
+            : faceLandmarks;
+        return obtainEyePatch(frame, shifted, facePaddingCoefs, faceCropSize, dstImgSize);
+    }
+
+    // Resize homography, computed exactly as in the two-pass version
+    const resizeH = computeHomography(
+        [[0, 0], [0, cropH], [cropW, cropH], [cropW, 0]],
+        [[0, 0], [0, dstImgSize[1]], [dstImgSize[0], dstImgSize[1]], [dstImgSize[0], 0]],
+    );
+    const Ri = inverse(new Matrix(resizeH)).to2DArray();
+    const Hi = inverse(new Matrix(H)).to2DArray();
+
+    const outW = dstImgSize[0];
+    const outH = dstImgSize[1];
+    const output = new ImageData(outW, outH);
+    const dst = output.data;
+    const src = frame.data;
+    // Bounds are always those of the full frame; when only a region of it was
+    // read back, pixels are fetched from that region with an offset.
+    const srcW = region ? region.fullWidth : frame.width;
+    const srcH = region ? region.fullHeight : frame.height;
+    const offX = region ? region.x : 0;
+    const offY = region ? region.y : 0;
+    const bufW = frame.width;
+    const bufH = frame.height;
+
+    for (let y = 0; y < outH; y++) {
+        for (let x = 0; x < outW; x++) {
+            // Output -> eye-strip crop (second warp of the two-pass version)
+            const d1 = Ri[2][0] * x + Ri[2][1] * y + Ri[2][2];
+            const cx = Math.floor((Ri[0][0] * x + Ri[0][1] * y + Ri[0][2]) / d1);
+            const cy = Math.floor((Ri[1][0] * x + Ri[1][1] * y + Ri[1][2]) / d1);
+            if (cx < 0 || cy < 0 || cx >= cropW || cy >= cropH) continue;
+
+            // Crop -> warped face image; rows outside it read as transparent
+            const wy = cy + cropY;
+            if (wy < 0 || wy >= faceCropSize) continue;
+            const wx = cx;
+
+            // Warped face -> source frame (first warp of the two-pass version)
+            const d2 = Hi[2][0] * wx + Hi[2][1] * wy + Hi[2][2];
+            const ix = Math.floor((Hi[0][0] * wx + Hi[0][1] * wy + Hi[0][2]) / d2);
+            const iy = Math.floor((Hi[1][0] * wx + Hi[1][1] * wy + Hi[1][2]) / d2);
+            if (ix < 0 || iy < 0 || ix >= srcW || iy >= srcH) continue;
+            const bx = ix - offX;
+            const by = iy - offY;
+            if (bx < 0 || by < 0 || bx >= bufW || by >= bufH) continue;
+
+            const si = (by * bufW + bx) * 4;
+            const di = (y * outW + x) * 4;
+            dst[di] = src[si];
+            dst[di + 1] = src[si + 1];
+            dst[di + 2] = src[si + 2];
+            dst[di + 3] = src[si + 3];
+        }
+    }
+
+    return output;
 }
 
 // ============================================================================
